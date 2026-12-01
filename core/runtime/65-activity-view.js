@@ -482,6 +482,7 @@
       let lastToggleSig = '';
 
       function escHtml(s) {
+        if (typeof escapeHtmlShared === 'function') return escapeHtmlShared(s);
         return String(s || '')
           .replace(/&/g, '&amp;')
           .replace(/</g, '&lt;')
@@ -490,7 +491,7 @@
       }
 
       function isZhUi() {
-        return Boolean(MODULES.i18n);
+        return typeof isZhUiShared === 'function' ? isZhUiShared() : Boolean(MODULES.i18n);
       }
 
       function readJsonStorage(key, fallback) {
@@ -499,7 +500,7 @@
           const raw = localStorage.getItem(key);
           if (!raw) return fallback;
           const parsed = JSON.parse(raw);
-          return parsed && typeof parsed === 'object' ? parsed : fallback;
+          return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : fallback;
         } catch {
           return fallback;
         }
@@ -1385,6 +1386,9 @@
             } else if (act === 'mark-all-read') {
               markAllPriorityRead();
               closeOptionsMenu();
+            } else if (act === 'undo-mark-all-read') {
+              undoMarkAllPriorityRead();
+              closeOptionsMenu();
             } else if (act === 'ctx-open') {
               const cid = target.getAttribute('data-av-cid');
               const modSec = Number(target.getAttribute('data-av-mod-sec') || 0);
@@ -1466,7 +1470,14 @@
           '<span>' +
           escHtml(s.markAllRead) +
           '</span>' +
-          '</button>';
+          '</button>' +
+          (lastMarkAllSnapshot
+            ? '<button type="button" class="ag-av-menu-item" role="menuitem" data-av-act="undo-mark-all-read">' +
+              '<span>' +
+              escHtml(isZhUi() ? '撤销全部已读' : 'Undo mark all read') +
+              '</span>' +
+              '</button>'
+            : '');
       }
 
       function toggleOptionsMenu(anchorBtn) {
@@ -1518,21 +1529,48 @@
         renderNow();
       }
 
+      let lastMarkAllSnapshot = null;
+
       function markAllPriorityRead() {
         if (disposed) return;
         const { items } = collectConversations();
+        const prevSnapshot = {
+          localReadTimes: Object.assign({}, localReadTimes),
+          manualUnreadMap: Object.assign({}, manualUnreadMap),
+          heldPriorityIds: new Set(heldPriorityIds),
+          clearedReadIds: new Set(clearedReadIds)
+        };
+        let changed = 0;
         for (let i = 0; i < items.length; i++) {
           const it = items[i];
           if (!it || !it.id || it.isArchived) continue;
           if (it.isScheduled && !prefs.showScheduled) continue;
           if (it.isUnread && !it.isActive) {
             markConversationRead(it.id, it.modSec);
+            changed += 1;
             if (prefs.showPriority && !(prefs.showPinned && it.isPinned)) {
               heldPriorityIds.add(it.id);
               clearedReadIds.delete(it.id);
             }
           }
         }
+        if (changed > 0) {
+          lastMarkAllSnapshot = prevSnapshot;
+        }
+        lastRenderSig = '';
+        renderNow();
+      }
+
+      function undoMarkAllPriorityRead() {
+        if (disposed || !lastMarkAllSnapshot) return;
+        const snap = lastMarkAllSnapshot;
+        lastMarkAllSnapshot = null;
+        localReadTimes = Object.assign({}, snap.localReadTimes);
+        manualUnreadMap = Object.assign({}, snap.manualUnreadMap);
+        heldPriorityIds = new Set(snap.heldPriorityIds);
+        clearedReadIds = new Set(snap.clearedReadIds);
+        writeJsonStorage(LS_READ_TIMES_KEY, localReadTimes);
+        writeJsonStorage(LS_MANUAL_UNREAD_KEY, manualUnreadMap);
         lastRenderSig = '';
         renderNow();
       }
@@ -2163,8 +2201,39 @@
           : '';
 
         const prevScroll = panel.scrollTop || 0;
+        const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+        let focusKey = null;
+        if (activeEl && typeof panel.contains === 'function' && panel.contains(activeEl)) {
+          if (activeEl.id) focusKey = { type: 'id', val: activeEl.id };
+          else if (activeEl.getAttribute && activeEl.getAttribute('data-cascade-id')) {
+            focusKey = { type: 'cid', val: activeEl.getAttribute('data-cascade-id') };
+          } else if (activeEl.classList && activeEl.classList.contains('ag-av-more-btn')) {
+            focusKey = { type: 'more' };
+          }
+        }
         panel.innerHTML = '<div class="ag-av-list" role="list">' + sectionsHtml + moreHtml + '</div>';
         if (prevScroll > 0) panel.scrollTop = prevScroll;
+        if (focusKey) {
+          let restoreEl = null;
+          if (focusKey.type === 'id') restoreEl = document.getElementById(focusKey.val);
+          else if (focusKey.type === 'cid') {
+            const cards = panel.querySelectorAll('.ag-av-card[data-cascade-id]');
+            for (let i = 0; i < cards.length; i++) {
+              if (cards[i].getAttribute('data-cascade-id') === focusKey.val) {
+                restoreEl = cards[i];
+                break;
+              }
+            }
+          } else if (focusKey.type === 'more') {
+            restoreEl = panel.querySelector('.ag-av-more-btn');
+          }
+          if (restoreEl && typeof restoreEl.focus === 'function') {
+            try { restoreEl.focus({ preventScroll: true }); } catch { try { restoreEl.focus(); } catch {} }
+          }
+        }
+        if (observedRoot && observedRoot.isConnected === false) {
+          ensureObserverTarget();
+        }
       }
 
       function scheduleRender() {
@@ -2296,6 +2365,9 @@
 
       function ensureObserverTarget() {
         if (!mo || disposed) return;
+        if (observedRoot && observedRoot.isConnected === false) {
+          observedRoot = null;
+        }
         const targetRoot = findSidebarObserverRoot() || document.body;
         if (!targetRoot || targetRoot === observedRoot) return;
         try {
@@ -2316,6 +2388,7 @@
         if (!pollTimer) {
           pollTimer = setInterval(() => {
             if (disposed || document.hidden || !isOpen) return;
+            if (observedRoot && observedRoot.isConnected === false) ensureObserverTarget();
             if (lastGroupedState && lastGroupedState.visibleItems.length > 0) {
               requestDaemonPreviews(lastGroupedState.visibleItems, true);
             }

@@ -504,6 +504,8 @@
       let obsTimer = null;
       let clickCheckTimer = null;
       let lastRenderedHtml = '';
+      let consecutiveFetchFailures = 0;
+      let nextRetryAfter = 0;
 
       function escHtml(s) {
         if (typeof escapeHtmlShared === 'function') return escapeHtmlShared(s);
@@ -517,7 +519,7 @@
       }
 
       function isZhUi() {
-        return Boolean(MODULES.i18n);
+        return typeof isZhUiShared === 'function' ? isZhUiShared() : Boolean(MODULES.i18n);
       }
 
       function untapCloudCodeService() {
@@ -669,10 +671,18 @@
           el.id = 'ag-quota';
           el.className = 'ag-quota';
           el.setAttribute('data-style', currentStyle);
+          el.setAttribute('role', 'button');
+          el.setAttribute('tabindex', '0');
         }
         if (!el.__agQuotaClickBound && typeof el.addEventListener === 'function') {
           el.__agQuotaClickBound = true;
           el.addEventListener('click', onQuotaClick);
+          el.addEventListener('keydown', (ev) => {
+            if (!ev || (ev.key !== 'Enter' && ev.key !== ' ')) return;
+            ev.preventDefault();
+            ev.stopPropagation();
+            onQuotaClick();
+          });
         }
         if (el.parentElement !== parent || el.nextElementSibling !== settingsBtn) {
           try {
@@ -1222,6 +1232,7 @@
           ? '点击立即刷新额度'
           : 'Click to refresh quota';
         if (el.getAttribute('title') !== nextTitle) el.setAttribute('title', nextTitle);
+        if (el.getAttribute('aria-label') !== nextTitle) el.setAttribute('aria-label', nextTitle);
         const nextHtml = buildMainQuotaHtml(lastGroups, activeIdx, currentStyle, otherStyle, modelLabel, isZh, nowMs);
         if (nextHtml !== lastRenderedHtml || el.innerHTML !== nextHtml) {
           lastRenderedHtml = nextHtml;
@@ -1252,6 +1263,8 @@
         const groups = parseQuotaSummary(res);
         lastFetchAt = nowMs;
         if (groups.length > 0) {
+          consecutiveFetchFailures = 0;
+          nextRetryAfter = 0;
           lastGroups = groups;
           snapshotAt = nowMs;
           if (MODULES.usageAnalytics && typeof CustomEvent === 'function') {
@@ -1282,8 +1295,18 @@
           }
           return;
         }
+        const recordFetchFailure = () => {
+          const failNow = Date.now();
+          lastFetchAt = failNow;
+          consecutiveFetchFailures += 1;
+          const backoffMs = Math.min(60000, 5000 * Math.pow(2, Math.min(consecutiveFetchFailures - 1, 3)));
+          nextRetryAfter = failNow + backoffMs;
+        };
         const svc = findCloudCodeService();
-        if (!svc) return;
+        if (!svc) {
+          recordFetchFailure();
+          return;
+        }
         fetchInFlight = true;
         let shouldFollowUpForce = false;
         let fetchOk = false;
@@ -1309,6 +1332,7 @@
             shouldFollowUpForce = true;
           }
         } catch {
+          recordFetchFailure();
           cachedService = null;
           untapCloudCodeService();
         } finally {
@@ -1329,7 +1353,8 @@
       function checkDomAndModel() {
         if (disposed || document.hidden) return;
         if (!lastGroups || lastGroups.length === 0) {
-          if (!fetchInFlight && Date.now() - lastFetchAt >= 5000) {
+          const nowCheck = Date.now();
+          if (!fetchInFlight && nowCheck >= nextRetryAfter && nowCheck - lastFetchAt >= 5000) {
             void fetchQuota(false);
           }
           return;

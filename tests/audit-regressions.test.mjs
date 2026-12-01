@@ -118,3 +118,57 @@ test('deriveEffortFromModelId supports minimal effort; parseProto handles null; 
   assert.equal(FEATURE_GROUPS.metrics.configKeys.includes('sshRemote'), false);
   assert.equal(escapeXml('a&b<c>"d"'), 'a&amp;b&lt;c&gt;&quot;d&quot;');
 });
+
+test('HTML/UI audit regressions: runtime hardening, links, rollback, backoff, and undo', () => {
+  const root = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '..');
+  const read = (rel) => fs.readFileSync(path.join(root, rel), 'utf8');
+
+  // #7: CSS var key/value guard in 00-head.js
+  const headJs = read('core/runtime/00-head.js');
+  assert.match(headJs, /CSS_VAR_KEY_RE\s*=\s*\/\^--\[a-zA-Z0-9_-\]\+\$\//);
+  assert.match(headJs, /UNSAFE_CSS_VAL_RE/);
+
+  // #1 & #4: Quota retry backoff + keyboard role/tabindex
+  const quotaJs = read('core/runtime/55-quota-ui.js');
+  assert.match(quotaJs, /recordFetchFailure/);
+  assert.match(quotaJs, /nextRetryAfter/);
+  assert.match(quotaJs, /el\.setAttribute\('role',\s*'button'\)/);
+  assert.match(quotaJs, /el\.setAttribute\('tabindex',\s*'0'\)/);
+
+  // #2 & #7: Settings rollback + fork links (zero upstream/tracking URLs) + safe data-fam-key lookup
+  const settingsJs = read('core/runtime/75-settings-ui.js');
+  assert.doesNotMatch(settingsJs, /nkjDSLcvanv/);
+  assert.doesNotMatch(settingsJs, /x\.com\/shehxuhxjx66088/);
+  assert.match(settingsJs, /https:\/\/github\.com\/Kiasma1\/antigravity-codex-theme\/issues/);
+  assert.match(settingsJs, /rollbackCfg/);
+  assert.doesNotMatch(settingsJs, /querySelector\('\[data-fam-key="'/);
+
+  // #7 & #13: Activity View array storage guard + undo mark-all-read
+  const avJs = read('core/runtime/65-activity-view.js');
+  assert.match(avJs, /!Array\.isArray\(parsed\)/);
+  assert.match(avJs, /undo-mark-all-read/);
+
+  // #4, #6, #9, #12: user/custom.js button semantics, offline pill click, fallback quickSig, reduced-motion
+  const customJs = read('user/custom.js');
+  assert.doesNotMatch(customJs, /ag-compact-layer/);
+  assert.match(customJs, /<button type="button" class="ag-sm-pill"/);
+  assert.match(customJs, /<button type="button" class="ag-qnav-rail"/);
+  assert.match(customJs, /prefers-reduced-motion:\s*reduce/);
+  assert.match(customJs, /selTag\s*=\s*'b'/);
+});
+
+test('HTML/UI audit regressions: responsive layout, reduced motion, dead token cleanup, and assets hygiene', () => {
+  const root = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '..');
+  const read = (rel) => fs.readFileSync(path.join(root, rel), 'utf8');
+
+  assert.match(read('core/styles/00-base.css'), /@media\s*\(prefers-reduced-motion:\s*reduce\)/);
+  assert.match(read('user/custom.css'), /@media\s*\(prefers-reduced-motion:\s*reduce\)/);
+  assert.match(read('core/styles/35-quota.css'), /repeat\(2,\s*minmax\(0,\s*1fr\)\)/);
+  assert.match(read('core/styles/42-usage-analytics.css'), /overflow-x:\s*auto/);
+  assert.doesNotMatch(read('core/styles/42-usage-analytics.css'), /body\.ag-codex-dark/);
+  assert.doesNotMatch(read('core/styles/42-usage-analytics.css'), /--ag-ua-d5/);
+  assert.doesNotMatch(read('core/styles/45-settings-ui.css'), /--ag-s-sidebar:/);
+
+  const assetFiles = fs.readdirSync(path.join(root, 'assets')).sort();
+  assert.deepEqual(assetFiles, ['light-dark-themes.png']);
+});

@@ -23,8 +23,11 @@
     for (const selector of ['[data-testid="conversation-list-sidebar"]', '[data-testid="conversation-row-sidebar"]', '[data-testid="settings-sidebar"]', 'body']) {
       const el = document.querySelector(selector);
       if (!el) continue;
-      const key = Object.keys(el).find((name) => name.startsWith('__reactFiber$') || name.startsWith('__reactInternalInstance$'));
-      let fiber = el[key];
+      let fiber = typeof getReactFiber === 'function' ? getReactFiber(el) : null;
+      if (!fiber) {
+        const key = Object.keys(el).find((name) => name.startsWith('__reactFiber$') || name.startsWith('__reactInternalInstance$'));
+        fiber = el[key];
+      }
       for (let depth = 0; fiber && depth < 240; depth++, fiber = fiber.return) {
         const value = fiber.memoizedProps?.value;
         if (typeof value?.store?.getState === 'function') result.store ??= value.store;
@@ -68,9 +71,12 @@
   function createUsageAnalyticsPane({ root, request, isZhUi, openChat }) {
     const t = (en, zh) => isZhUi() ? zh : en;
     const locale = () => isZhUi() ? 'zh-CN' : 'en-US';
-    const esc = (str) => String(str ?? '').replace(/[&<>"']/g, (c) => ({
-      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
-    })[c]);
+    const esc = (str) =>
+      typeof escapeHtmlShared === 'function'
+        ? escapeHtmlShared(str)
+        : String(str ?? '').replace(/[&<>"']/g, (c) => ({
+            '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+          })[c]);
     const num = (value) => Number.isFinite(Number(value)) ? Number(value) : 0;
     const compact = (n) => num(n).toLocaleString(locale(), { notation: 'compact', maximumFractionDigits: 1 });
     const exact = (n) => num(n).toLocaleString(locale(), { maximumFractionDigits: 1 });
@@ -883,12 +889,65 @@
       hideTooltip();
     }
 
+    function captureFocusDescriptor() {
+      const ae = typeof document !== 'undefined' ? document.activeElement : null;
+      if (!ae || (typeof root.contains === 'function' && !root.contains(ae))) return null;
+      const ctrl = ae.getAttribute?.('data-ua-control');
+      if (ctrl) {
+        return {
+          type: 'control',
+          val: ctrl,
+          selStart: typeof ae.selectionStart === 'number' ? ae.selectionStart : null
+        };
+      }
+      const act = ae.getAttribute?.('data-ua-action');
+      if (act) {
+        return {
+          type: 'action',
+          act,
+          val: ae.getAttribute?.('data-ua-value') ?? '',
+          log: ae.getAttribute?.('data-ua-log') ?? ''
+        };
+      }
+      if (ae.id) return { type: 'id', val: ae.id };
+      return null;
+    }
+
+    function restoreFocusDescriptor(desc) {
+      if (!desc) return;
+      let target = null;
+      if (desc.type === 'control') {
+        target = root.querySelector('[data-ua-control="' + desc.val + '"]');
+      } else if (desc.type === 'action') {
+        const list = root.querySelectorAll('[data-ua-action]');
+        for (let i = 0; i < list.length; i++) {
+          const el = list[i];
+          if (
+            el.getAttribute?.('data-ua-action') === desc.act &&
+            (el.getAttribute?.('data-ua-value') ?? '') === desc.val &&
+            (el.getAttribute?.('data-ua-log') ?? '') === desc.log
+          ) {
+            target = el;
+            break;
+          }
+        }
+      } else if (desc.type === 'id') {
+        target = typeof document !== 'undefined' ? document.getElementById(desc.val) : null;
+      }
+      if (target && typeof target.focus === 'function') {
+        try { target.focus({ preventScroll: true }); } catch { try { target.focus(); } catch {} }
+        if (typeof desc.selStart === 'number' && typeof target.setSelectionRange === 'function') {
+          try { target.setSelectionRange(desc.selStart, desc.selStart); } catch {}
+        }
+      }
+    }
+
     function render() {
       if (destroyed) return;
       hideTooltip();
       const store = currentStore();
-      const searchActive = document.activeElement?.getAttribute?.('data-ua-control') === 'log-search';
-      const selStart = searchActive ? document.activeElement.selectionStart : null;
+      const prevScrollTop = root.scrollTop || 0;
+      const focusDesc = captureFocusDescriptor();
       const bodyNotice = notice();
       const mainBody = bodyNotice
         ? quotaStrip() + bodyNotice
@@ -906,15 +965,8 @@
           '</div>' +
           logsSection(store);
       root.innerHTML = '<div class="ag-ua-layout">' + filterBar(store) + mainBody + '</div>';
-      if (searchActive) {
-        const input = root.querySelector('input[data-ua-control="log-search"]');
-        if (input && typeof input.focus === 'function') {
-          input.focus();
-          if (typeof selStart === 'number' && typeof input.setSelectionRange === 'function') {
-            input.setSelectionRange(selStart, selStart);
-          }
-        }
-      }
+      if (prevScrollTop > 0) root.scrollTop = prevScrollTop;
+      restoreFocusDescriptor(focusDesc);
     }
 
     function matchingReduxChatIds(term) {
@@ -1089,8 +1141,26 @@
       }
     }
 
+    let isComposingSearch = false;
+
+    function onCompositionStart(event) {
+      if (event.target?.getAttribute?.('data-ua-control') === 'log-search') {
+        isComposingSearch = true;
+      }
+    }
+
+    function onCompositionEnd(event) {
+      if (event.target?.getAttribute?.('data-ua-control') !== 'log-search') return;
+      isComposingSearch = false;
+      state.logSearch = event.target.value || '';
+      state.logPage = 1;
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(() => { searchTimer = null; refresh(); }, 160);
+    }
+
     function onInput(event) {
       if (event.target.getAttribute?.('data-ua-control') !== 'log-search') return;
+      if (isComposingSearch || event.isComposing) return;
       state.logSearch = event.target.value || '';
       state.logPage = 1;
       clearTimeout(searchTimer);
@@ -1110,12 +1180,29 @@
       }
     }
 
-    function onQuota() { if (!destroyed) render(); }
+    function onQuota() {
+      if (destroyed) return;
+      const existing = root.querySelector ? root.querySelector('.ag-ua-quota-strip') : null;
+      const nextHtml = quotaStrip();
+      if (existing && nextHtml && typeof document !== 'undefined' && typeof document.createElement === 'function') {
+        const tmp = document.createElement('div');
+        tmp.innerHTML = nextHtml;
+        const nextEl = tmp.firstElementChild;
+        if (nextEl && existing.parentNode) {
+          existing.parentNode.insertBefore(nextEl, existing);
+          existing.remove();
+          return;
+        }
+      }
+      render();
+    }
 
     const handlers = {
       click: onClick,
       change: onChange,
       input: onInput,
+      compositionstart: onCompositionStart,
+      compositionend: onCompositionEnd,
       keydown: onKey,
       pointerover: showTooltip,
       pointermove: moveTooltip,
@@ -1273,6 +1360,7 @@
     function open() {
       watchUntil = Date.now() + 2000;
       openRequested = true;
+      if (typeof syncObserverScope === 'function') syncObserverScope(true);
       sync();
       if (!openRequested) return;
       if (nav) nav.click();
@@ -1285,13 +1373,22 @@
 
     window.__ag_on_usage_analytics = reply;
     window.__ag_open_usage_analytics = open;
-    let syncTimer = null, delayedSyncTimer = null;
+    let syncTimer = null, delayedSyncTimer = null, observerSubtree = null;
+    function syncObserverScope(needSubtree) {
+      if (disposed || observerSubtree === needSubtree) return;
+      observerSubtree = needSubtree;
+      try {
+        observer.disconnect();
+        observer.observe(document.body, { childList: true, subtree: Boolean(needSubtree) });
+      } catch {}
+    }
     function scheduleSync(delay) {
       if (syncTimer === null) syncTimer = setTimeout(() => { syncTimer = null; sync(); }, delay);
     }
     function onDocClick(event) {
       if (disposed || !event.target?.closest?.('[data-testid="settings-button"]')) return;
       watchUntil = Date.now() + 2000;
+      syncObserverScope(true);
       clearTimeout(syncTimer);
       syncTimer = null;
       scheduleSync(40);
@@ -1309,15 +1406,19 @@
         return;
       }
       if (syncTimer !== null) return;
-      if (Date.now() < watchUntil || window.location?.search?.includes('settingsOpen=true') ||
-          records.some(record => record.target === document.body && record.addedNodes?.length > 0)) {
+      const watching = Date.now() < watchUntil || Boolean(window.location?.search?.includes('settingsOpen=true'));
+      if (watching || records.some(record => record.target === document.body && record.addedNodes?.length > 0)) {
         scheduleSync(40);
+      } else if (observerSubtree) {
+        syncObserverScope(false);
       }
     }
     document.addEventListener('click', onDocClick, true);
     const observer = new MutationObserver(onMutation);
-    observer.observe(document.body, { childList: true, subtree: true });
+    const initialSubtree = Boolean(window.location?.search?.includes('settingsOpen=true'));
+    syncObserverScope(initialSubtree);
     sync();
+    if (sidebar) syncObserverScope(true);
     window.__ag_cleanup_fns.push(() => {
       disposed = true;
       document.removeEventListener('click', onDocClick, true);

@@ -348,3 +348,14 @@ button, [role="button"], select {
   letter-spacing: -0.01em !important;
   color: var(--ag-dialog-item-fg, #171717) !important;
 }
+
+@media (prefers-reduced-motion: reduce) {
+  :is(#antigravity\.agentSidePanelInputBox, [id="antigravity.agentSidePanelInputBox"], .surface-composer, .surface-composer-card),
+  :is(#ag-live-metrics-pill, .ag-live-metrics-pill, #ag-live-metrics-tooltip, #ag-turn-metrics-tooltip, #ag-quota, #ag-activity-toggle-btn, #ag-activity-tooltip, #ag-activity-view, #ag-activity-options-menu, #ag-settings-pane, #ag-settings-nav-btn, .ag-prompt-ghost-overlay, .ag-prompt-ghost-kbd),
+  :is(#ag-live-metrics-pill, .ag-live-metrics-pill, #ag-live-metrics-tooltip, #ag-quota, #ag-activity-view, #ag-settings-pane) * {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

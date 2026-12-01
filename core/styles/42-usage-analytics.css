@@ -18,15 +18,15 @@
   --ag-ua-sub: #f2f4f8;
   --ag-ua-fg: #0d1117;
   --ag-ua-fg2: #3b4252;
-  --ag-ua-muted: #7c8594;
-  --ag-ua-muted2: #a5aebc;
+  --ag-ua-muted: #5f6775;
+  --ag-ua-muted2: #666e7c;
   --ag-ua-line: #eaedf2;
   --ag-ua-line2: #dde2ec;
   --ag-ua-hov: #f4f7fc;
-  --ag-ua-acc: #3b6ff5;
+  --ag-ua-acc: #2457d6;
   --ag-ua-acc-bg: rgba(59, 111, 245, 0.10);
-  --ag-ua-acc-fg: #2b5be0;
-  --ag-ua-focus: #3b6ff5;
+  --ag-ua-acc-fg: #1d4ed8;
+  --ag-ua-focus: #2457d6;
 
   /* Trend bars (distinct soft 3-hue stack: blue cache, emerald input, warm amber output) */
   --ag-ua-bar-out: #eb7f34;
@@ -46,12 +46,11 @@
   --ag-ua-d2: #10a37f;
   --ag-ua-d3: #e8903c;
   --ag-ua-d4: #8b6cf2;
-  --ag-ua-d5: #7bb0fb;
   --ag-ua-d6: #d4dae4;
 
-  --ag-ua-good: #10a37f;
-  --ag-ua-warn: #d9822b;
-  --ag-ua-bad: #e5484d;
+  --ag-ua-good: #047857;
+  --ag-ua-warn: #b45309;
+  --ag-ua-bad: #c81e1e;
   --ag-ua-bad-bg: rgba(229, 72, 77, 0.065);
   --ag-ua-scheme: light;
   --ag-ua-shadow: 0 10px 26px rgba(15, 23, 42, 0.12);
@@ -60,14 +59,14 @@
 }
 
 /* Dark mode — Deep Slate + Codex Blue primary with soft accents */
-:is(html[data-ag-theme-mode="dark"] body, html.dark body, body.dark, body.theme-dark, body.ag-codex-dark, body[data-agy-theme].dark) :is(#ag-analytics-nav-btn, #ag-analytics-pane) {
+:is(html[data-ag-theme-mode="dark"] body, html.dark body, body.dark, body.theme-dark, body[data-agy-theme].dark) :is(#ag-analytics-nav-btn, #ag-analytics-pane) {
   --ag-ua-canvas: #131519;
   --ag-ua-card: #191c22;
   --ag-ua-sub: #21252e;
   --ag-ua-fg: #edf0f5;
   --ag-ua-fg2: #c0c6d4;
-  --ag-ua-muted: #7f8799;
-  --ag-ua-muted2: #5b6375;
+  --ag-ua-muted: #9ba3b4;
+  --ag-ua-muted2: #8e97aa;
   --ag-ua-line: #262b35;
   --ag-ua-line2: #323947;
   --ag-ua-hov: #1f2430;
@@ -91,7 +90,6 @@
   --ag-ua-d2: #2ec597;
   --ag-ua-d3: #f09e54;
   --ag-ua-d4: #a78bfa;
-  --ag-ua-d5: #3a63b8;
   --ag-ua-d6: #3f4756;
 
   --ag-ua-good: #2ec597;
@@ -188,8 +186,11 @@
   box-shadow: none !important;
 }
 #ag-analytics-pane .ag-ua-filter-pill:focus-within,
-#ag-analytics-pane .ag-ua-pg-size:focus-within {
-  border-color: var(--ag-ua-line2);
+#ag-analytics-pane .ag-ua-pg-size:focus-within,
+#ag-analytics-pane .ag-ua-pg-jump:focus-within {
+  border-color: var(--ag-ua-focus);
+  outline: 2px solid var(--ag-ua-focus);
+  outline-offset: 1px;
 }
 
 #ag-analytics-pane .is-good { color: var(--ag-ua-good) !important; }
@@ -290,6 +291,7 @@
   align-items: center;
   gap: 7px;
   font-size: 11px;
+  font-variant-numeric: tabular-nums;
   color: var(--ag-ua-muted);
 }
 #ag-analytics-pane .ag-ua-pill-btn {
@@ -576,12 +578,14 @@
   display: flex;
   flex-direction: column;
   justify-content: center;
+  overflow-x: auto;
 }
 #ag-analytics-pane .ag-ua-hm7-grid {
   display: grid;
-  grid-template-columns: 26px repeat(24, minmax(0, 1fr));
+  grid-template-columns: 26px repeat(24, minmax(11px, 1fr));
   gap: 0;
   align-items: center;
+  min-width: 290px;
 }
 #ag-analytics-pane .ag-ua-hm7-day {
   font-size: 10.5px;
@@ -597,8 +601,9 @@
 }
 #ag-analytics-pane .ag-ua-hm7-hrs {
   display: grid;
-  grid-template-columns: 26px repeat(24, minmax(0, 1fr));
+  grid-template-columns: 26px repeat(24, minmax(11px, 1fr));
   gap: 0;
+  min-width: 290px;
   margin-top: 4px;
   font-size: 10px;
   color: var(--ag-ua-muted);
@@ -607,8 +612,9 @@
 
 #ag-analytics-pane .ag-ua-hmcal-months {
   display: grid;
-  grid-template-columns: 18px repeat(26, minmax(0, 1fr));
+  grid-template-columns: 18px repeat(26, minmax(10px, 1fr));
   gap: 0;
+  min-width: 290px;
   margin-bottom: 3px;
   font-size: 10px;
   color: var(--ag-ua-muted);
@@ -619,8 +625,9 @@
 }
 #ag-analytics-pane .ag-ua-hmcal-grid {
   display: grid;
-  grid-template-columns: 18px repeat(26, minmax(0, 1fr));
+  grid-template-columns: 18px repeat(26, minmax(10px, 1fr));
   gap: 0;
+  min-width: 290px;
   align-items: center;
 }
 #ag-analytics-pane .ag-ua-hmcal-day {
@@ -653,6 +660,7 @@
   gap: 10px;
   margin-top: 8px;
   font-size: 11px;
+  font-variant-numeric: tabular-nums;
   color: var(--ag-ua-muted);
 }
 #ag-analytics-pane .ag-ua-hm-foot b { color: var(--ag-ua-fg); font-weight: 550; }
@@ -805,13 +813,15 @@
 
 #ag-analytics-pane .ag-ua-log-card {
   padding: 0;
-  overflow: hidden;
+  overflow-x: auto;
+  overflow-y: hidden;
   font-variant-numeric: tabular-nums;
 }
 #ag-analytics-pane .ag-ua-log-cols,
 #ag-analytics-pane .ag-ua-log-row {
   display: grid;
-  grid-template-columns: 84px minmax(0, 1.25fr) minmax(0, 1.35fr) 62px 54px 68px 48px 58px;
+  grid-template-columns: 84px minmax(80px, 1.25fr) minmax(80px, 1.35fr) 62px 54px 68px 48px 58px;
+  min-width: 580px;
   gap: 8px;
   align-items: center;
   padding: 0 14px;
@@ -1154,7 +1164,8 @@
 @container (max-width: 580px) {
   #ag-analytics-pane .ag-ua-log-cols,
   #ag-analytics-pane .ag-ua-log-row {
-    grid-template-columns: 78px minmax(0, 1fr) 62px 54px 52px;
+    grid-template-columns: 78px minmax(72px, 1fr) 62px 54px 52px;
+    min-width: 362px;
     gap: 6px;
     padding: 0 10px;
   }

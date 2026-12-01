@@ -406,6 +406,7 @@
             pageTitle: 'Codex 主题',
             manualRefreshLabel: '手动刷新主题与配置',
             savedBadge: '已同步',
+            saveFailedBadge: '保存失败',
             refreshedBadge: '已刷新',
             githubLabel: 'GitHub',
             feedbackLabel: '反馈',
@@ -530,6 +531,7 @@
           pageTitle: 'Codex Theme',
           manualRefreshLabel: 'Reload theme & config',
           savedBadge: 'Synced',
+          saveFailedBadge: 'Save failed',
           refreshedBadge: 'Refreshed',
           githubLabel: 'GitHub',
           feedbackLabel: 'Feedback',
@@ -909,7 +911,19 @@
       }
 
       async function commitPatch(patch) {
-        // Optimistic local state update for snappy UX
+        const prevConfig = {
+          telemetryLayout: uiState.config.telemetryLayout,
+          telemetryCacheMode: uiState.config.telemetryCacheMode,
+          quotaStyle: uiState.config.quotaStyle,
+          quotaOtherStyle: uiState.config.quotaOtherStyle,
+          fonts: normalizeLocalFonts(uiState.config.fonts),
+          promptSuggestionModel: uiState.config.promptSuggestionModel,
+          sshHosts: Array.isArray(uiState.config.sshHosts) ? uiState.config.sshHosts.slice() : [],
+          modules: Object.assign({}, uiState.config.modules)
+        };
+        const prevAgyStatus = Object.assign({}, uiState.agyStatus);
+
+        // Optimistic local state update for snappy UX; badge only flashes after daemon confirms write
         if (patch.modules) {
           Object.assign(uiState.config.modules, patch.modules);
           if (patch.modules.promptSuggestions === false) {
@@ -947,17 +961,47 @@
         if (Array.isArray(patch.sshHosts)) {
           uiState.config.sshHosts = patch.sshHosts.slice();
         }
-        window.__ag_settings_saved_label = 'saved';
-        window.__ag_settings_saved_until = Date.now() + 1800;
+        window.__ag_settings_save_error = '';
         const paneEl = document.getElementById('ag-settings-pane');
         if (paneEl) window.__ag_settings_scroll_top = paneEl.scrollTop;
         renderPane();
         syncStatusPoller();
 
         const res = await callDaemonBinding('__agUpdateSettings', { patch });
-        if (!disposed && res) {
+        if (disposed) return;
+        if (res && res.ok) {
+          window.__ag_settings_save_error = '';
           applyRemoteState(res, true);
+          return;
         }
+
+        // Roll back optimistic state on daemon failure or config rejection
+        const rollbackCfg = res && res.config ? res.config : prevConfig;
+        uiState.config = {
+          telemetryLayout: rollbackCfg.telemetryLayout || prevConfig.telemetryLayout,
+          telemetryCacheMode: rollbackCfg.telemetryCacheMode || prevConfig.telemetryCacheMode,
+          quotaStyle: rollbackCfg.quotaStyle || prevConfig.quotaStyle,
+          quotaOtherStyle: rollbackCfg.quotaOtherStyle || prevConfig.quotaOtherStyle,
+          fonts: normalizeLocalFonts(rollbackCfg.fonts || prevConfig.fonts),
+          promptSuggestionModel: rollbackCfg.promptSuggestionModel || prevConfig.promptSuggestionModel,
+          sshHosts: Array.isArray(rollbackCfg.sshHosts) ? rollbackCfg.sshHosts.slice() : prevConfig.sshHosts,
+          modules: Object.assign({}, prevConfig.modules, rollbackCfg.modules || {})
+        };
+        uiState.agyStatus = prevAgyStatus;
+        if (patch.quotaStyle && typeof window.__ag_set_quota_style === 'function') {
+          try { window.__ag_set_quota_style(uiState.config.quotaStyle); } catch {}
+        }
+        if (patch.quotaOtherStyle && typeof window.__ag_set_quota_other_style === 'function') {
+          try { window.__ag_set_quota_other_style(uiState.config.quotaOtherStyle); } catch {}
+        }
+        if (patch.fonts && typeof window.__ag_apply_user_fonts === 'function') {
+          try { window.__ag_apply_user_fonts(uiState.config.fonts); } catch {}
+        }
+        window.__ag_settings_save_error = (res && res.error) ? String(res.error) : (isZhUi() ? '后台服务未响应' : 'Daemon unavailable');
+        window.__ag_settings_saved_label = 'error';
+        window.__ag_settings_saved_until = Date.now() + 4000;
+        renderPane();
+        syncStatusPoller();
       }
 
       function syncStatusPoller() {
@@ -1380,7 +1424,14 @@
             } else {
               sub.hidden = true;
             }
-            const parentRow = list.querySelector('[data-fam-key="' + hoveredFamilyKey + '"]');
+            const famRows = list.querySelectorAll('[data-fam-key]');
+            let parentRow = null;
+            for (let i = 0; i < famRows.length; i++) {
+              if (famRows[i].getAttribute('data-fam-key') === hoveredFamilyKey) {
+                parentRow = famRows[i];
+                break;
+              }
+            }
             if (parentRow) parentRow.focus();
           } else if (!isSub && ev.key === 'Escape') {
             ev.preventDefault();
@@ -1431,7 +1482,14 @@
         triggerBtn.setAttribute('aria-expanded', 'true');
 
         // Preview submenu for currently selected family on open
-        const selectedRow = root.querySelector('[data-fam-key="' + hoveredFamilyKey + '"]');
+        const allFamRows = root.querySelectorAll('[data-fam-key]');
+        let selectedRow = null;
+        for (let i = 0; i < allFamRows.length; i++) {
+          if (allFamRows[i].getAttribute('data-fam-key') === hoveredFamilyKey) {
+            selectedRow = allFamRows[i];
+            break;
+          }
+        }
         const selectedFam = (uiState.families || AG_SETTINGS_FALLBACK_FAMILIES).find((f) => f.key === hoveredFamilyKey);
         if (selectedRow && selectedFam && selectedFam.efforts && selectedFam.efforts.length > 0) {
           openEffortSubmenu(selectedFam, selectedRow, { focusFirst: false });
@@ -1641,6 +1699,36 @@
           }
         });
 
+        menu.addEventListener('keydown', (ev) => {
+          if (!ev) return;
+          const items = Array.from(menu.querySelectorAll('.ag-s-menu-list > button[role="menuitemradio"]'));
+          if (ev.key === 'Escape') {
+            ev.preventDefault();
+            ev.stopPropagation();
+            hideFontMenu({ restoreFocus: true, fromPointer: false });
+            return;
+          }
+          if (ev.key === 'Tab') {
+            hideFontMenu({ restoreFocus: false });
+            return;
+          }
+          if (items.length === 0) return;
+          const curIdx = items.indexOf(document.activeElement);
+          if (ev.key === 'ArrowDown') {
+            ev.preventDefault();
+            items[(curIdx + 1 + items.length) % items.length].focus();
+          } else if (ev.key === 'ArrowUp') {
+            ev.preventDefault();
+            items[(curIdx - 1 + items.length) % items.length].focus();
+          } else if (ev.key === 'Home') {
+            ev.preventDefault();
+            items[0].focus();
+          } else if (ev.key === 'End') {
+            ev.preventDefault();
+            items[items.length - 1].focus();
+          }
+        });
+
         return menu;
       }
 
@@ -1742,6 +1830,25 @@
 
         const pane = document.getElementById('ag-settings-pane');
         if (!pane) return;
+
+        let prevFocusDesc = null;
+        const curActiveEl = typeof document !== 'undefined' ? document.activeElement : null;
+        if (curActiveEl && typeof pane.contains === 'function' && pane.contains(curActiveEl)) {
+          if (curActiveEl.id) prevFocusDesc = { type: 'id', val: curActiveEl.id };
+          else if (curActiveEl.getAttribute && curActiveEl.getAttribute('data-seg')) {
+            prevFocusDesc = {
+              type: 'seg',
+              seg: curActiveEl.getAttribute('data-seg'),
+              val: curActiveEl.getAttribute('data-val') || ''
+            };
+          } else if (curActiveEl.getAttribute && curActiveEl.getAttribute('data-quota-style')) {
+            prevFocusDesc = { type: 'qstyle', val: curActiveEl.getAttribute('data-quota-style') };
+          } else if (curActiveEl.getAttribute && curActiveEl.getAttribute('data-quota-other-style')) {
+            prevFocusDesc = { type: 'qostyle', val: curActiveEl.getAttribute('data-quota-other-style') };
+          } else if (curActiveEl.getAttribute && curActiveEl.getAttribute('data-font-trigger')) {
+            prevFocusDesc = { type: 'font', val: curActiveEl.getAttribute('data-font-trigger') };
+          }
+        }
 
         const cfg = uiState.config;
         const mods = cfg.modules || {};
@@ -1977,7 +2084,13 @@
               escHtml(s.addHostBtn) +
               '</button>');
 
-        const savedLabel = window.__ag_settings_saved_label === 'refreshed' ? s.refreshedBadge : s.savedBadge;
+        const isSaveErr = window.__ag_settings_saved_label === 'error';
+        const savedLabel = isSaveErr
+          ? s.saveFailedBadge
+          : window.__ag_settings_saved_label === 'refreshed'
+            ? s.refreshedBadge
+            : s.savedBadge;
+        const saveErrDetail = isSaveErr && window.__ag_settings_save_error ? String(window.__ag_settings_save_error) : '';
 
         pane.innerHTML =
           '<div class="ag-s-header">' +
@@ -1994,19 +2107,21 @@
           '" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.67M13.5 2.5v2.8h-2.8"/></svg>' +
           '</button>' +
           '<span id="ag-s-hot-badge" class="ag-s-hot-badge"' +
+          (isSaveErr ? ' data-tone="error" role="alert"' : ' role="status"') +
+          (saveErrDetail ? ' title="' + escHtml(saveErrDetail) + '"' : '') +
           (savedActive ? '' : ' hidden') +
           '>' +
-          escHtml(savedLabel) +
+          escHtml(saveErrDetail ? savedLabel + ' · ' + saveErrDetail : savedLabel) +
           '</span>' +
           '</div>' +
           '<div class="ag-s-hdr-links">' +
-          '<a id="ag-s-link-github" class="ag-s-hdr-link" href="https://github.com/nkjDSLcvanv/antigravity-codex-theme" target="_blank" rel="noopener noreferrer" data-ext-link="github">' +
+          '<a id="ag-s-link-github" class="ag-s-hdr-link" href="https://github.com/Kiasma1/antigravity-codex-theme" target="_blank" rel="noopener noreferrer" data-ext-link="github">' +
           '<svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg>' +
           '<span>' +
           escHtml(s.githubLabel) +
           '</span>' +
           '</a>' +
-          '<a id="ag-s-link-feedback" class="ag-s-hdr-link" href="https://x.com/shehxuhxjx66088/status/2126138218185965569?a=GTzmV7FcYi2Wj97aJ1U&s=20" target="_blank" rel="noopener noreferrer" data-ext-link="feedback">' +
+          '<a id="ag-s-link-feedback" class="ag-s-hdr-link" href="https://github.com/Kiasma1/antigravity-codex-theme/issues" target="_blank" rel="noopener noreferrer" data-ext-link="feedback">' +
           '<svg width="11" height="11" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M9.52 6.77 15.48 0h-1.41L8.9 5.88 4.77 0H0l6.25 8.9L0 16h1.41l5.46-6.21L11.23 16H16L9.52 6.77Zm-1.93 2.2-.63-.89L1.92 1.04h2.17l4.07 5.7.63.89 5.29 7.4h-2.17L7.59 8.97Z"/></svg>' +
           '<span>' +
           escHtml(s.feedbackLabel) +
@@ -2526,6 +2641,42 @@
 
         if (prevScroll > 0) pane.scrollTop = prevScroll;
 
+        if (!addingHost && prevFocusDesc) {
+          let restoreEl = null;
+          if (prevFocusDesc.type === 'id') {
+            restoreEl = document.getElementById(prevFocusDesc.val);
+          } else if (prevFocusDesc.type === 'seg') {
+            const segs = pane.querySelectorAll('[data-seg]');
+            for (let i = 0; i < segs.length; i++) {
+              if (
+                segs[i].getAttribute('data-seg') === prevFocusDesc.seg &&
+                segs[i].getAttribute('data-val') === prevFocusDesc.val
+              ) {
+                restoreEl = segs[i];
+                break;
+              }
+            }
+          } else if (prevFocusDesc.type === 'qstyle') {
+            const qs = pane.querySelectorAll('[data-quota-style]');
+            for (let i = 0; i < qs.length; i++) {
+              if (qs[i].getAttribute('data-quota-style') === prevFocusDesc.val) { restoreEl = qs[i]; break; }
+            }
+          } else if (prevFocusDesc.type === 'qostyle') {
+            const qos = pane.querySelectorAll('[data-quota-other-style]');
+            for (let i = 0; i < qos.length; i++) {
+              if (qos[i].getAttribute('data-quota-other-style') === prevFocusDesc.val) { restoreEl = qos[i]; break; }
+            }
+          } else if (prevFocusDesc.type === 'font') {
+            const ft = pane.querySelectorAll('[data-font-trigger]');
+            for (let i = 0; i < ft.length; i++) {
+              if (ft[i].getAttribute('data-font-trigger') === prevFocusDesc.val) { restoreEl = ft[i]; break; }
+            }
+          }
+          if (restoreEl && typeof restoreEl.focus === 'function') {
+            try { restoreEl.focus({ preventScroll: true }); } catch { try { restoreEl.focus(); } catch {} }
+          }
+        }
+
         if (addingHost) {
           const inp = document.getElementById('ag-s-host-input');
           if (inp) {
@@ -2932,6 +3083,17 @@
         }, delayMs);
       }
 
+      let watchUntil = 0;
+      let observerSubtree = null;
+      const syncObserverScope = (needSubtree) => {
+        if (!observer || !document.body || disposed || observerSubtree === needSubtree) return;
+        observerSubtree = needSubtree;
+        try {
+          observer.disconnect();
+          observer.observe(document.body, { childList: true, subtree: Boolean(needSubtree) });
+        } catch {}
+      };
+
       const onDocClick = (ev) => {
         if (disposed) return;
         if (!SUPPORTS_POPOVER) {
@@ -2959,6 +3121,8 @@
           }
         }
         if (ev.target && ev.target.closest && ev.target.closest('[data-testid="settings-button"]')) {
+          watchUntil = Date.now() + 2000;
+          syncObserverScope(true);
           scheduleScan(40);
           if (delayedScanTimer) clearTimeout(delayedScanTimer);
           delayedScanTimer = setTimeout(() => {
@@ -2979,6 +3143,7 @@
                 }
                 return;
               }
+              const watching = Date.now() < watchUntil || window.location.search.includes('settingsOpen=true');
               if (window.location.search.includes('settingsOpen=true')) {
                 scheduleScan(80);
                 return;
@@ -3001,17 +3166,19 @@
                     }
                   }
                 }
+                if (!watching && observerSubtree) {
+                  syncObserverScope(false);
+                }
               } else if (document.querySelector('[data-testid="settings-sidebar"]')) {
                 scheduleScan(80);
               }
             })
           : null;
-      if (observer && document.body) {
-        observer.observe(document.body, { childList: true, subtree: true });
-      }
+      syncObserverScope(Boolean(window.location.search.includes('settingsOpen=true')));
       document.addEventListener('click', onDocClick, true);
 
       tryMountInSettingsModal();
+      if (activeDlg) syncObserverScope(true);
       if (
         uiState.update &&
         uiState.update.status === 'applied' &&

@@ -26,8 +26,8 @@ html[data-ag-preset] body[data-agy-theme].dark {
   --secondary: rgba(255, 255, 255, 0.08) !important;
   --secondary-foreground: #DEDEDE !important;
   --muted: rgba(255, 255, 255, 0.05) !important;
-  --muted-foreground: #959595 !important;
-  --placeholder: #787878 !important;
+  --muted-foreground: #9A9A9A !important;
+  --placeholder: #9B9B9B !important;
   --card: #232323 !important;
   --card-border: rgba(255, 255, 255, 0.09) !important;
   --card-edge: rgba(255, 255, 255, 0.08) !important;
@@ -49,7 +49,6 @@ html[data-ag-preset] body[data-agy-theme].dark {
   --success: #34D399 !important;
 
   --ag-composer-tray-bg: #262626;
-  --ag-composer-tray-border: transparent;
   --ag-composer-card-bg: #363636;
   --ag-composer-card-border: rgba(255, 255, 255, 0.07);
   --ag-composer-card-shadow: 0 3px 12px rgba(0, 0, 0, 0.24), 0 1px 3px rgba(0, 0, 0, 0.18);
@@ -87,12 +86,12 @@ body[data-agy-theme][data-newux-theme="onyx"].dark .agy-sidebar-row[data-selecte
   box-shadow: none !important;
 }
 
-/* Composer dark mode outer tray & inner floating card overrides */
+/* Composer dark mode outer tray & inner floating card specificity overrides (driven by --ag-composer-* tokens) */
 :is(html[data-ag-theme-mode="dark"] body, body.dark) :is(#antigravity\.agentSidePanelInputBox, [id="antigravity.agentSidePanelInputBox"], .surface-composer, .surface-composer.bg-card-border) {
   --nux-composer-frame-radius: 21px;
   --nux-composer-radius: 20px;
   padding: 1px !important;
-  background-color: #262626 !important;
+  background-color: var(--ag-composer-tray-bg) !important;
   border: 0 !important;
   border-radius: 21px !important;
   box-shadow: none !important;
@@ -106,8 +105,8 @@ body[data-agy-theme][data-newux-theme="onyx"].dark .surface-composer > .surface-
   [id="antigravity.agentSidePanelInputBox"] .surface-composer-card,
   [id="antigravity.agentSidePanelInputBox"] > div.bg-card
 ) {
-  background-color: #363636 !important;
-  border: 1px solid rgba(255, 255, 255, 0.07) !important;
+  background-color: var(--ag-composer-card-bg) !important;
+  border: 1px solid var(--ag-composer-card-border) !important;
   border-radius: 20px !important;
   box-shadow: var(--ag-composer-card-shadow) !important;
 }
@@ -117,7 +116,7 @@ body[data-agy-theme][data-newux-theme="onyx"].dark .surface-composer > .surface-
   .surface-composer-card:focus-within,
   [id="antigravity.agentSidePanelInputBox"]:focus-within .surface-composer-card
 ) {
-  border-color: rgba(255, 255, 255, 0.12) !important;
+  border-color: var(--ag-composer-card-focus-border) !important;
   box-shadow: var(--ag-composer-card-focus-shadow) !important;
 }
 

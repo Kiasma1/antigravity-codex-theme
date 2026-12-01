@@ -911,12 +911,15 @@
             } catch {}
             overlay = document.createElement('div');
             overlay.className = OVERLAY_CLASS;
+            overlay.setAttribute('aria-hidden', 'true');
 
             const textEl = document.createElement('div');
             textEl.className = 'ag-prompt-ghost-text';
 
             const kbd = document.createElement('kbd');
             kbd.className = 'ag-prompt-ghost-kbd';
+            kbd.setAttribute('role', 'button');
+            kbd.setAttribute('aria-label', MODULES.i18n ? '接受预测输入' : 'Accept suggestion');
             kbd.textContent = 'Tab';
             kbd.title = MODULES.i18n ? '按 Tab 或 → 填入预测输入' : 'Press Tab or → to accept suggestion';
             kbd.addEventListener('mousedown', (ev) => {
@@ -1133,13 +1136,19 @@
         scheduleTick(120);
       }
 
+      const OWN_THEME_MUTATION_SEL =
+        '.' +
+        OVERLAY_CLASS +
+        ', #ag-live-metrics-pill, .ag-live-metrics-pill, #ag-live-metrics-tooltip, #ag-turn-metrics-tooltip, #ag-quota, #ag-activity-view, #ag-qnav-root, #ag-session-modes, #ag-u-toast';
+
       function isOwnOverlayMutation(records) {
         if (!Array.isArray(records) || records.length === 0) return false;
         for (let i = 0; i < records.length; i++) {
           const r = records[i];
           if (!r) return false;
           const target = r.target;
-          if (target && target.closest && target.closest('.' + OVERLAY_CLASS)) continue;
+          const targetEl = target && target.nodeType === 1 ? target : target && target.parentElement;
+          if (targetEl && targetEl.closest && targetEl.closest(OWN_THEME_MUTATION_SEL)) continue;
           if (r.type === 'attributes') return false;
           const nodes = [];
           if (r.addedNodes) {
@@ -1150,11 +1159,32 @@
           }
           if (nodes.length === 0) return false;
           const allOverlay = nodes.every(
-            (n) => n && n.nodeType === 1 && n.classList && n.classList.contains(OVERLAY_CLASS)
+            (n) =>
+              n &&
+              n.nodeType === 1 &&
+              ((n.classList && n.classList.contains(OVERLAY_CLASS)) ||
+                (typeof n.matches === 'function' && n.matches(OWN_THEME_MUTATION_SEL)))
           );
           if (!allOverlay) return false;
         }
         return true;
+      }
+
+      let fastReconcileRaf = null;
+      function scheduleFastReconcile() {
+        if (disposed || fastReconcileRaf !== null) return;
+        const run = () => {
+          const id = fastReconcileRaf;
+          fastReconcileRaf = null;
+          if (id !== null) pendingRafs.delete(id);
+          if (!disposed && needsFastReconcile()) reconcileAllPanesFast();
+        };
+        if (typeof requestAnimationFrame === 'function') {
+          fastReconcileRaf = requestAnimationFrame(run);
+        } else {
+          fastReconcileRaf = setTimeout(run, 16);
+        }
+        pendingRafs.add(fastReconcileRaf);
       }
 
       function isEditorOnlyMutation(records) {
@@ -1171,12 +1201,44 @@
         return true;
       }
 
+      function hasImmediateReconcileSignal(records) {
+        if (!Array.isArray(records)) return false;
+        for (let i = 0; i < records.length; i++) {
+          const r = records[i];
+          if (!r) continue;
+          if (r.type === 'attributes') return true;
+          const lists = [r.addedNodes, r.removedNodes];
+          for (let l = 0; l < lists.length; l++) {
+            const nodes = lists[l];
+            if (!nodes || !nodes.length) continue;
+            for (let j = 0; j < nodes.length; j++) {
+              const n = nodes[j];
+              if (!n || n.nodeType !== 1) continue;
+              const tid = n.getAttribute ? n.getAttribute('data-testid') || '' : '';
+              if (
+                tid === 'input-cancel-button' ||
+                tid === 'conversation-view' ||
+                tid === 'side-question-tab-composer' ||
+                tid === 'subagent-tab-composer'
+              ) {
+                return true;
+              }
+            }
+          }
+        }
+        return false;
+      }
+
       const observer =
         typeof MutationObserver !== 'undefined'
           ? new MutationObserver((records) => {
               if (disposed || isOwnOverlayMutation(records)) return;
               if (!isEditorOnlyMutation(records) && needsFastReconcile()) {
-                reconcileAllPanesFast();
+                if (hasImmediateReconcileSignal(records)) {
+                  reconcileAllPanesFast();
+                } else {
+                  scheduleFastReconcile();
+                }
               }
               scheduleTick(280);
             })

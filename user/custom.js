@@ -23,7 +23,7 @@
   const MANAGED_COMMANDS = new Set([...PONYTAIL_CYCLE, '/ponytail off', ...ADHD_CYCLE]);
 
   // Remove any leftover nodes from a prior hot-reload before mounting fresh state
-  for (const staleId of [CONTAINER_ID, 'ag-compact-layer', QNAV_ID, TOAST_ID]) {
+  for (const staleId of [CONTAINER_ID, QNAV_ID, TOAST_ID]) {
     try {
       const stale = document.getElementById(staleId);
       if (stale) stale.remove();
@@ -38,15 +38,19 @@
 
   let lastRenderSig = '';
   let lastRequestedCid = '';
+  const modeReqStartedAt = new Map();
   let observedBtn = null;
   let btnRo = null;
 
   let lastActivePaneEl = null;
+  let lastOutlinePaneEl = null;
   let lastOutlineSig = '';
+  let lastRenderedListSig = '';
   let lastBubbleQuickSig = '';
   let cachedOutlineItems = [];
   let cachedActiveIdx = -1;
   let isQnavOpen = false;
+  let setQnavOpenFn = null;
   const previewCache = typeof WeakMap !== 'undefined' ? new WeakMap() : null;
   const KEY_GUARD_SEL = '.monaco-editor, .monaco-diff-editor, .xterm, textarea, input';
 
@@ -273,18 +277,21 @@
     if (!cid || (!force && cid === lastRequestedCid)) return;
     if (typeof window.__agRequestSessionModes === 'function') {
       lastRequestedCid = cid;
+      if (!modeReqStartedAt.has(cid)) modeReqStartedAt.set(cid, Date.now());
       try {
         window.__agRequestSessionModes(cid);
       } catch {}
     }
   }
 
-  function formatModeTitle(name, info, isPonytail) {
-    if (!info) return name + '：读取中…';
-    const lvl = isPonytail && info.level ? info.level + ' · ' : '';
+  function formatModeTitle(name, info, isPonytail, offline) {
     const clickHint = isPonytail
       ? '\n点击循环填入切换指令（full → ultra → lite → stop）'
       : '\n点击填入开关指令（回车生效）';
+    if (!info) {
+      return offline ? name + '：状态未连接（仍可点击填入指令）' + clickHint : name + '：读取中…' + clickHint;
+    }
+    const lvl = isPonytail && info.level ? info.level + ' · ' : '';
     if (info.active) {
       if (info.source === 'chat-on') return name + '：已启动（' + lvl + '会话指令开启）' + clickHint;
       if (info.source === 'global') return name + '：已启动（' + lvl + '新会话默认配置）' + clickHint;
@@ -312,48 +319,51 @@
   }
 
   function ensureModesContainer(btn) {
+    const host = (btn && btn.parentElement) || btn;
+    if (!host) return null;
     let el = document.getElementById(CONTAINER_ID);
     if (!el) {
-      el = document.createElement('span');
+      el = document.createElement('div');
       el.id = CONTAINER_ID;
       el.className = 'ag-session-modes';
       el.setAttribute('role', 'group');
       el.setAttribute('aria-label', '会话模式切换');
       el.innerHTML =
-        '<span class="ag-sm-pill" data-mode="ponytail" role="button" tabindex="0"><span class="ag-sm-dot"></span><span class="ag-sm-label">Ponytail</span></span>' +
-        '<span class="ag-sm-pill" data-mode="adhd" role="button" tabindex="0"><span class="ag-sm-dot"></span><span class="ag-sm-label">ADHD</span></span>';
-      const blockBubble = (e) => {
+        '<button type="button" class="ag-sm-pill" data-mode="ponytail"><span class="ag-sm-dot"></span><span class="ag-sm-label">Ponytail</span></button>' +
+        '<button type="button" class="ag-sm-pill" data-mode="adhd"><span class="ag-sm-dot"></span><span class="ag-sm-label">ADHD</span></button>';
+      el.addEventListener('click', (e) => {
         if (!e) return;
+        const pill = e.target && e.target.closest ? e.target.closest('.ag-sm-pill') : null;
+        if (!pill) return;
         e.stopPropagation();
         e.preventDefault();
-      };
-      el.addEventListener('mousedown', blockBubble);
-      el.addEventListener('click', (e) => {
-        blockBubble(e);
-        const pill = e.target && e.target.closest ? e.target.closest('.ag-sm-pill') : null;
-        if (!pill || pill.getAttribute('data-state') === 'loading') return;
-        const modeKey = pill.getAttribute('data-mode');
-        if (modeKey === 'ponytail' || modeKey === 'adhd') {
-          handleModePillActivate(modeKey);
-        }
-      });
-      el.addEventListener('keydown', (e) => {
-        if (!e || (e.key !== 'Enter' && e.key !== ' ')) return;
-        const pill = e.target && e.target.closest ? e.target.closest('.ag-sm-pill') : null;
-        if (!pill || pill.getAttribute('data-state') === 'loading') return;
-        blockBubble(e);
         const modeKey = pill.getAttribute('data-mode');
         if (modeKey === 'ponytail' || modeKey === 'adhd') {
           handleModePillActivate(modeKey);
         }
       });
     }
-    if (el.parentElement !== btn) {
+    if (host !== btn && typeof getComputedStyle === 'function') {
       try {
-        btn.appendChild(el);
+        if (getComputedStyle(host).position === 'static') {
+          host.style.position = 'relative';
+        }
+      } catch {}
+    }
+    if (el.parentElement !== host) {
+      try {
+        if (host !== btn && btn.nextSibling) {
+          host.insertBefore(el, btn.nextSibling);
+        } else {
+          host.appendChild(el);
+        }
       } catch {
         return null;
       }
+    }
+    if (host !== btn && btn.offsetHeight > 0) {
+      el.setAttribute('data-positioned', 'sibling');
+      el.style.top = Math.round(btn.offsetTop + btn.offsetHeight / 2) + 'px';
     }
     if (observedBtn !== btn && typeof ResizeObserver !== 'undefined') {
       if (btnRo) {
@@ -374,6 +384,7 @@
     if (!pill) return;
     pill.setAttribute('data-state', state);
     pill.setAttribute('title', title);
+    pill.setAttribute('aria-label', title.split('\n')[0]);
     if (disabled) {
       pill.setAttribute('data-disabled', 'true');
     } else {
@@ -406,15 +417,18 @@
     const modes = modesByCid[cid] || null;
     const p = modes && modes.ponytail ? modes.ponytail : null;
     const a = modes && modes.adhd ? modes.adhd : null;
+    const bridgeMissing = typeof window.__agRequestSessionModes !== 'function';
+    const reqStarted = modeReqStartedAt.get(cid) || 0;
+    const timedOut = !modes && (bridgeMissing || (reqStarted > 0 && Date.now() - reqStarted >= 3000));
 
-    const pState = !p ? 'loading' : p.active ? 'on' : 'off';
-    const aState = !a ? 'loading' : a.active ? 'on' : 'off';
+    const pState = p ? (p.active ? 'on' : 'off') : timedOut ? 'off' : 'loading';
+    const aState = a ? (a.active ? 'on' : 'off') : timedOut ? 'off' : 'loading';
     const pLabel =
       p && p.active && p.level && p.level !== 'full'
         ? 'Ponytail·' + p.level[0].toUpperCase()
         : 'Ponytail';
-    const pTitle = formatModeTitle('Ponytail', p, true);
-    const aTitle = formatModeTitle('i-have-adhd', a, false);
+    const pTitle = formatModeTitle('Ponytail', p, true, timedOut);
+    const aTitle = formatModeTitle('i-have-adhd', a, false, timedOut);
     const pDisabled = Boolean(p && p.source === 'plugin-disabled');
     const aDisabled = Boolean(a && a.source === 'plugin-disabled');
 
@@ -485,6 +499,36 @@
     });
   }
 
+  function renderQnavList(root) {
+    if (!root || lastRenderedListSig === lastOutlineSig) return;
+    const listEl = root.querySelector('.ag-qnav-list');
+    if (!listEl) return;
+    lastRenderedListSig = lastOutlineSig;
+    listEl.textContent = '';
+    for (let i = 0; i < cachedOutlineItems.length; i++) {
+      const it = cachedOutlineItems[i];
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'ag-qnav-item';
+      btn.setAttribute('data-idx', String(i));
+      btn.title = it.preview;
+
+      const idxSpan = document.createElement('span');
+      idxSpan.className = 'ag-qnav-idx';
+      idxSpan.textContent = String(i + 1);
+
+      const txtSpan = document.createElement('span');
+      txtSpan.className = 'ag-qnav-txt';
+      // Exempt from codex-theme i18n engine so English user prompts stay verbatim
+      txtSpan.setAttribute('data-testid', 'conversation-navigator-turn');
+      txtSpan.textContent = it.preview;
+
+      btn.appendChild(idxSpan);
+      btn.appendChild(txtSpan);
+      listEl.appendChild(btn);
+    }
+  }
+
   function ensureQnavRoot() {
     let root = document.getElementById(QNAV_ID);
     if (!root && document.body) {
@@ -496,21 +540,28 @@
         '<div class="ag-qnav-hdr"><span class="ag-qnav-title">我的提问</span><kbd class="ag-qnav-kbd">Alt+↑↓</kbd></div>' +
         '<div class="ag-qnav-list"></div>' +
         '</div>' +
-        '<div class="ag-qnav-rail" title="悬停展开提问目录（Alt+↑/↓ 切换）"></div>';
+        '<button type="button" class="ag-qnav-rail" aria-expanded="false" aria-label="展开我的提问目录" title="悬停或点击展开提问目录（Alt+↑/↓ 切换）"></button>';
 
-      const setOpen = (open) => {
+      const setOpen = (open, restoreFocus = false) => {
         if (qnavLeaveTimer) {
           clearTimeout(qnavLeaveTimer);
           qnavLeaveTimer = null;
         }
-        isQnavOpen = open;
-        if (open) {
+        isQnavOpen = Boolean(open);
+        const railBtn = root.querySelector('.ag-qnav-rail');
+        if (railBtn) railBtn.setAttribute('aria-expanded', isQnavOpen ? 'true' : 'false');
+        if (isQnavOpen) {
+          renderQnavList(root);
           root.setAttribute('data-open', 'true');
           syncQnavActiveState(true);
         } else {
           root.removeAttribute('data-open');
+          if (restoreFocus && railBtn && typeof railBtn.focus === 'function') {
+            try { railBtn.focus(); } catch {}
+          }
         }
       };
+      setQnavOpenFn = setOpen;
 
       root.addEventListener('mouseenter', () => setOpen(true));
       root.addEventListener('mouseleave', () => {
@@ -560,8 +611,13 @@
   function jumpToOutlineIndex(idx, announce) {
     const item = cachedOutlineItems[idx];
     if (!item || !item.el || !item.el.isConnected) return;
+    const reduceMotion = Boolean(
+      typeof window !== 'undefined' &&
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    );
     try {
-      item.el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      item.el.scrollIntoView({ behavior: reduceMotion ? 'auto' : 'smooth', block: 'center' });
     } catch {
       try {
         item.el.scrollIntoView(true);
@@ -630,32 +686,45 @@
 
     const pane = !isModalOpen() ? getActiveConversationPane() : null;
     if (!pane) {
+      if (isQnavOpen && setQnavOpenFn) setQnavOpenFn(false);
       root.hidden = true;
       cachedOutlineItems = [];
+      lastOutlinePaneEl = null;
       lastOutlineSig = '';
+      lastRenderedListSig = '';
       return;
     }
 
     const pr = pane.getBoundingClientRect();
     if (pr.width < 360 || pr.height < 220) {
+      if (isQnavOpen && setQnavOpenFn) setQnavOpenFn(false);
       root.hidden = true;
       return;
     }
 
-    const rawNodes = pane.querySelectorAll('[data-testid="user-message-content"]');
+    let rawNodes = pane.querySelectorAll('[data-testid="user-message-content"]');
+    let selTag = 'u';
+    if (rawNodes.length === 0) {
+      rawNodes = pane.querySelectorAll('.agy-user-bubble');
+      selTag = 'b';
+    }
     const lastNode = rawNodes.length > 0 ? rawNodes[rawNodes.length - 1] : null;
-    const quickSig = rawNodes.length + ':' + (lastNode ? String(lastNode.textContent || '').length : 0);
+    const quickSig = selTag + ':' + rawNodes.length + ':' + (lastNode ? String(lastNode.textContent || '').length : 0);
     const items =
+      lastOutlinePaneEl === pane &&
       quickSig === lastBubbleQuickSig &&
       cachedOutlineItems.length > 0 &&
       cachedOutlineItems[cachedOutlineItems.length - 1].el.isConnected
         ? cachedOutlineItems
         : collectUserMessages(pane);
+    lastOutlinePaneEl = pane;
     lastBubbleQuickSig = quickSig;
     cachedOutlineItems = items;
     if (items.length < 2) {
+      if (isQnavOpen && setQnavOpenFn) setQnavOpenFn(false);
       root.hidden = true;
       lastOutlineSig = '';
+      lastRenderedListSig = '';
       return;
     }
 
@@ -671,18 +740,17 @@
     root.style.transform = 'translateY(-50%)';
 
     const sig = items.length + '|' + items.map((it) => it.preview).join('\u0001');
-    if (sig !== lastOutlineSig) {
+    const outlineChanged = sig !== lastOutlineSig;
+    if (outlineChanged) {
       lastOutlineSig = sig;
       const titleEl = root.querySelector('.ag-qnav-title');
       if (titleEl) titleEl.textContent = '我的提问 (' + items.length + ')';
 
       const railEl = root.querySelector('.ag-qnav-rail');
-      const listEl = root.querySelector('.ag-qnav-list');
-      if (railEl && listEl) {
+      if (railEl) {
         railEl.textContent = '';
-        listEl.textContent = '';
 
-        // Cap visual rail ticks to 24 evenly sampled markers for long chats while panel lists all
+        // Cap visual rail ticks to 24 evenly sampled markers for long chats while panel lists all lazily
         const maxTicks = 24;
         const step = items.length > maxTicks ? (items.length - 1) / (maxTicks - 1) : 1;
         const tickIdxs = new Set();
@@ -691,42 +759,33 @@
         }
 
         for (let i = 0; i < items.length; i++) {
-          const it = items[i];
           if (tickIdxs.has(i)) {
             const tick = document.createElement('span');
             tick.className = 'ag-qnav-tick';
             tick.setAttribute('data-idx', String(i));
             railEl.appendChild(tick);
           }
-
-          const btn = document.createElement('button');
-          btn.type = 'button';
-          btn.className = 'ag-qnav-item';
-          btn.setAttribute('data-idx', String(i));
-          btn.title = it.preview;
-
-          const idxSpan = document.createElement('span');
-          idxSpan.className = 'ag-qnav-idx';
-          idxSpan.textContent = String(i + 1);
-
-          const txtSpan = document.createElement('span');
-          txtSpan.className = 'ag-qnav-txt';
-          // Exempt from codex-theme i18n engine so English user prompts stay verbatim
-          txtSpan.setAttribute('data-testid', 'conversation-navigator-turn');
-          txtSpan.textContent = it.preview;
-
-          btn.appendChild(idxSpan);
-          btn.appendChild(txtSpan);
-          listEl.appendChild(btn);
         }
       }
+      if (isQnavOpen) {
+        renderQnavList(root);
+      }
+      syncQnavActiveState(false);
+    } else if (isQnavOpen) {
+      syncQnavActiveState(false);
     }
-
-    syncQnavActiveState(false);
   }
 
   function onGlobalKeyDown(e) {
     if (disposed || !e || e.isComposing) return;
+    if (e.key === 'Escape' && isQnavOpen && setQnavOpenFn) {
+      const root = document.getElementById(QNAV_ID);
+      const focusInPanel = Boolean(root && document.activeElement && root.contains && root.contains(document.activeElement));
+      e.preventDefault();
+      e.stopPropagation();
+      setQnavOpenFn(false, focusInPanel);
+      return;
+    }
     if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
     if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
     if (isModalOpen() || hasOpenPopupMenu()) return;
@@ -753,6 +812,11 @@
 
   function onTrackActivePane(e) {
     const t = e && e.target;
+    if (isQnavOpen && setQnavOpenFn && e && e.type === 'pointerdown') {
+      if (!t || !t.closest || !t.closest('#' + QNAV_ID)) {
+        setQnavOpenFn(false);
+      }
+    }
     if (!t || !t.closest) return;
     const cv = t.closest('[data-testid="conversation-view"]');
     if (cv && cv !== lastActivePaneEl) {

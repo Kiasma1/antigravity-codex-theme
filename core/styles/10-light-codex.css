@@ -34,7 +34,6 @@ html:not([data-ag-theme-mode="dark"]) body:not(.dark) {
   --home-glow: transparent !important;
 
   --ag-composer-tray-bg: #F7F7F8;
-  --ag-composer-tray-border: transparent;
   --ag-composer-card-bg: #FFFFFF;
   --ag-composer-card-border: rgba(0, 0, 0, 0.07);
   --ag-composer-card-shadow: 0 2px 10px rgba(0, 0, 0, 0.035), 0 1px 2px rgba(0, 0, 0, 0.02);
@@ -44,9 +43,9 @@ html:not([data-ag-theme-mode="dark"]) body:not(.dark) {
   --ag-composer-top-hover-bg: rgba(0, 0, 0, 0.06);
   --ag-composer-top-hover-fg: #0D0D0D;
   --ag-composer-ctrl-fg: #171717;
-  --ag-send-btn-bg: #2B7FFF;
-  --ag-send-btn-hover-bg: #1D6FEF;
-  --ag-send-btn-border: #2B7FFF;
+  --ag-send-btn-bg: #1D64D8;
+  --ag-send-btn-hover-bg: #1752B5;
+  --ag-send-btn-border: #1D64D8;
   --ag-send-btn-shadow: 0 2px 6px rgba(43, 127, 255, 0.28);
 
   --ag-sidebar-fg: #171717;

@@ -7,13 +7,11 @@
 /* Light mode — Ink */
 #ag-quota,
 .ag-quota-tt {
-  --ag-q-mut: var(--muted-foreground, #8b8b92);
+  --ag-q-mut: var(--muted-foreground, #646872);
   --ag-q-fg: var(--foreground, #18181b);
   --ag-q-fg-2: var(--secondary-foreground, #3c3c42);
-  --ag-q-card: var(--card, #ffffff);
   --ag-q-tile: transparent;
   --ag-q-tile-other: transparent;
-  --ag-q-tile-border: transparent;
   --ag-q-line: rgba(15, 23, 42, 0.08);
   --ag-q-badge-bg: #18181b;
   --ag-q-badge-fg: #ffffff;
@@ -21,20 +19,18 @@
   --ag-q-track: rgba(0, 0, 0, 0.085);
   --ag-q-fill: #2a2a2e;
   --ag-q-low: #c49a4f;
-  --ag-q-low-text: #a8803a;
+  --ag-q-low-text: #92630e;
   --ag-q-crit: #c4513f;
   --ag-q-font: var(--font-sans, Inter, -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", system-ui, sans-serif);
 }
 
 /* Dark mode — Ink */
 :is(html[data-ag-theme-mode="dark"] body, html.dark body, body.dark, body.theme-dark, body[data-agy-theme].dark) :is(#ag-quota, .ag-quota-tt) {
-  --ag-q-mut: var(--muted-foreground, #84848c);
+  --ag-q-mut: var(--muted-foreground, #9a9ca6);
   --ag-q-fg: var(--foreground, #ececef);
   --ag-q-fg-2: var(--secondary-foreground, #c4c4ca);
-  --ag-q-card: var(--card, #202024);
   --ag-q-tile: transparent;
   --ag-q-tile-other: transparent;
-  --ag-q-tile-border: transparent;
   --ag-q-line: rgba(255, 255, 255, 0.08);
   --ag-q-badge-bg: #e6e6ea;
   --ag-q-badge-fg: #141417;
@@ -241,6 +237,7 @@
 #ag-quota {
   position: relative;
   display: block;
+  container-type: inline-size;
   margin: 4px 0 2px;
   padding: 5px 8px;
   border-radius: 10px;
@@ -251,6 +248,10 @@
   font-variant-numeric: tabular-nums;
   cursor: pointer;
   user-select: none;
+}
+#ag-quota:focus-visible {
+  outline: 2px solid var(--primary, #1d64d8);
+  outline-offset: 2px;
 }
 #ag-quota em,
 .ag-quota-tt em {
@@ -317,7 +318,7 @@
 
 #ag-quota .ag-quota-tiles {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 6px;
 }
 #ag-quota .ag-quota-tile {
@@ -367,7 +368,7 @@
 #ag-quota .ag-quota-gauge-dial {
   position: relative;
   width: 56px;
-  height: 30px;
+  min-height: 30px;
 }
 #ag-quota .ag-quota-tile b.ag-quota-gauge-pct {
   position: absolute;
@@ -452,8 +453,14 @@
 }
 #ag-quota .ag-quota-o-grid {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px;
+}
+@container (max-width: 210px) {
+  #ag-quota .ag-quota-tiles,
+  #ag-quota .ag-quota-o-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 #ag-quota .ag-quota-o-col {
   display: flex;

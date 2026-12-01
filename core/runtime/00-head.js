@@ -66,6 +66,10 @@
       .replace(/'/g, '&#39;');
   }
 
+  function isZhUiShared() {
+    return Boolean(MODULES && MODULES.i18n);
+  }
+
   const SELECTORS = Object.assign(
     {
       inputBoxId: 'antigravity.agentSidePanelInputBox',
@@ -153,11 +157,14 @@
     const lightDecls = [];
     const darkDecls = [];
 
+    const CSS_VAR_KEY_RE = /^--[a-zA-Z0-9_-]+$/;
+    const UNSAFE_CSS_VAL_RE = /(?:url\s*\(|expression\s*\(|@import)/i;
     for (let i = 0; i < keys.length; i++) {
       const k = keys[i];
       const v = varsObj[k];
-      if (!k.startsWith('--') || v === null || v === undefined || String(v).trim() === '') continue;
+      if (!CSS_VAR_KEY_RE.test(k) || v === null || v === undefined || String(v).trim() === '') continue;
       const cleanVal = String(v).trim().replace(/[;{}]/g, '');
+      if (!cleanVal || UNSAFE_CSS_VAL_RE.test(cleanVal)) continue;
       if (k.startsWith('--ag-dark-')) {
         darkDecls.push(`${k}: ${cleanVal} !important;`);
       } else if (k.startsWith('--ag-')) {

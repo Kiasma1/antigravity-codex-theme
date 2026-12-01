@@ -421,8 +421,8 @@ html[data-ag-activity-open="true"] #ag-activity-view {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 20px;
-  height: 20px;
+  min-width: 24px;
+  min-height: 24px;
   padding: 0;
   border: 0;
   border-radius: 5px;
@@ -492,13 +492,18 @@ html[data-ag-activity-open="true"] #ag-activity-view {
   padding: 6px 10px 8px;
   font-size: 13px;
   line-height: 18px;
-  color: var(--ag-sidebar-muted-fg, #676767);
-  opacity: 0.62;
+  color: #646872;
   user-select: none;
 }
 
 :is(html[data-ag-theme-mode="dark"], body.dark, body.theme-dark) #ag-activity-view .ag-av-empty {
-  color: #8E8E8E;
+  color: #9CA3AF;
+}
+
+#ag-activity-view :is(.ag-av-icon-btn, .ag-av-card-action-btn, .ag-av-more-btn):focus-visible,
+#ag-activity-options-menu :is(.ag-av-menu-reset, .ag-av-menu-item):focus-visible {
+  outline: 2px solid var(--primary, #1D64D8);
+  outline-offset: 1px;
 }
 
 #ag-activity-view .ag-av-more-btn {
@@ -584,8 +589,8 @@ html[data-ag-activity-open="true"] #ag-activity-view {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 22px;
-  height: 22px;
+  min-width: 24px;
+  min-height: 24px;
   padding: 0;
   border: 0;
   border-radius: 6px;

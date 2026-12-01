@@ -10,7 +10,6 @@
 #ag-settings-effort-menu,
 #ag-settings-font-menu {
   --ag-s-bg: var(--background, #FFFFFF);
-  --ag-s-sidebar: var(--sidebar, #FAFAFA);
   --ag-s-selected: var(--sidebar-secondary, var(--secondary, rgba(0, 0, 0, 0.06)));
   --ag-s-hover: var(--muted, rgba(0, 0, 0, 0.04));
   --ag-s-card: var(--card, var(--background, transparent));
@@ -45,7 +44,6 @@
 /* Codex Light palette — applied ONLY when Codex Theme module is enabled (html[data-ag-preset]) */
 html[data-ag-preset]:not([data-ag-theme-mode="dark"]):not(:has(> body.dark)) :is(#ag-settings-nav-wrap, #ag-settings-pane, #ag-settings-model-menu, #ag-settings-effort-menu, #ag-settings-font-menu) {
   --ag-s-bg: var(--background, #FFFFFF);
-  --ag-s-sidebar: var(--sidebar, #F9F9F9);
   --ag-s-selected: var(--sidebar-secondary, #EFEFEF);
   --ag-s-hover: rgba(0, 0, 0, 0.045);
   --ag-s-card: var(--card, #FFFFFF);
@@ -54,13 +52,13 @@ html[data-ag-preset]:not([data-ag-theme-mode="dark"]):not(:has(> body.dark)) :is
   --ag-s-hairline: rgba(0, 0, 0, 0.06);
   --ag-s-fg: #0D0D0D;
   --ag-s-fg-2: #525252;
-  --ag-s-fg-3: #858585;
-  --ag-s-primary: #2B7FFF;
-  --ag-s-focus: #2B7FFF;
+  --ag-s-fg-3: #646872;
+  --ag-s-primary: #1D64D8;
+  --ag-s-focus: #1D64D8;
   --ag-s-switch-off: #D1D5DB;
-  --ag-s-ok: #10B981;
-  --ag-s-warn: #D97706;
-  --ag-s-err: #DC2626;
+  --ag-s-ok: #047857;
+  --ag-s-warn: #B45309;
+  --ag-s-err: #C81E1E;
   --ag-s-seg-bg: #F3F4F6;
   --ag-s-seg-active: #FFFFFF;
   --ag-s-seg-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
@@ -71,7 +69,6 @@ html[data-ag-preset]:not([data-ag-theme-mode="dark"]):not(:has(> body.dark)) :is
 /* Codex Dark palette — applied ONLY when Codex Theme module is enabled */
 :is(html[data-ag-preset][data-ag-theme-mode="dark"] body, html[data-ag-preset].dark body, html[data-ag-preset] body.dark, html[data-ag-preset] body.theme-dark, html[data-ag-preset] body[data-agy-theme].dark) :is(#ag-settings-nav-wrap, #ag-settings-pane, #ag-settings-model-menu, #ag-settings-effort-menu, #ag-settings-font-menu) {
   --ag-s-bg: var(--background, #181818);
-  --ag-s-sidebar: var(--sidebar, #232323);
   --ag-s-selected: var(--sidebar-secondary, #353535);
   --ag-s-hover: rgba(255, 255, 255, 0.06);
   --ag-s-card: var(--card, #212121);
@@ -80,7 +77,7 @@ html[data-ag-preset]:not([data-ag-theme-mode="dark"]):not(:has(> body.dark)) :is
   --ag-s-hairline: rgba(255, 255, 255, 0.07);
   --ag-s-fg: #F5F5F5;
   --ag-s-fg-2: #B8B8B8;
-  --ag-s-fg-3: #8E8E8E;
+  --ag-s-fg-3: #9CA3AF;
   --ag-s-primary: #2C67C5;
   --ag-s-focus: #60A5FA;
   --ag-s-switch-off: #444444;
@@ -302,6 +299,11 @@ html[data-ag-preset]:not([data-ag-theme-mode="dark"]):not(:has(> body.dark)) :is
   transition: opacity 160ms ease;
 }
 
+#ag-settings-pane .ag-s-hot-badge[data-tone="error"] {
+  border-color: rgba(200, 30, 30, 0.4);
+  color: var(--ag-s-err) !important;
+}
+
 #ag-settings-pane .ag-s-hot-badge[hidden] {
   display: none !important;
 }
@@ -367,6 +369,13 @@ html[data-ag-preset]:not([data-ag-theme-mode="dark"]):not(:has(> body.dark)) :is
   align-items: center;
   justify-content: space-between;
   gap: 16px;
+}
+
+@media (max-width: 560px) {
+  #ag-settings-pane .ag-s-row-main {
+    flex-wrap: wrap;
+    gap: 10px;
+  }
 }
 
 #ag-settings-pane .ag-s-row-info {
@@ -580,6 +589,7 @@ html[data-ag-preset]:not([data-ag-theme-mode="dark"]):not(:has(> body.dark)) :is
   background-color: var(--ag-s-surface);
   color: var(--ag-s-fg-3) !important;
   font-family: var(--ag-s-mono) !important;
+  font-variant-numeric: tabular-nums;
   font-size: 11px !important;
   line-height: 17px !important;
 }
@@ -852,8 +862,12 @@ html[data-ag-preset]:not([data-ag-theme-mode="dark"]):not(:has(> body.dark)) :is
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  padding: 0 1px;
+  min-width: 24px;
+  min-height: 24px;
+  margin: -3px -5px -3px 0;
+  padding: 0;
   border: none;
+  border-radius: 4px;
   background: transparent;
   color: var(--ag-s-fg-3) !important;
   font-size: 13px !important;
@@ -863,6 +877,11 @@ html[data-ag-preset]:not([data-ag-theme-mode="dark"]):not(:has(> body.dark)) :is
 
 #ag-settings-pane .ag-s-chip-rm:hover {
   color: var(--ag-s-fg) !important;
+}
+
+#ag-settings-pane :is(.ag-s-chip-rm, .ag-s-add-chip-btn, .ag-s-link-btn, .ag-s-host-ok):focus-visible {
+  outline: 2px solid var(--ag-s-focus);
+  outline-offset: 2px;
 }
 
 #ag-settings-pane .ag-s-add-chip-btn {
@@ -900,6 +919,11 @@ html[data-ag-preset]:not([data-ag-theme-mode="dark"]):not(:has(> body.dark)) :is
   font-size: 12px !important;
   line-height: 18px !important;
   outline: none;
+}
+
+#ag-settings-pane .ag-s-host-input:focus-visible {
+  outline: 2px solid var(--ag-s-focus);
+  outline-offset: 1px;
 }
 
 #ag-settings-pane .ag-s-host-input[data-invalid="1"] {

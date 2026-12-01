@@ -57,15 +57,20 @@
   color: #0D0D0D !important;
 }
 
+:is(#ag-live-metrics-pill, .ag-live-metrics-pill):focus-visible {
+  outline: 2px solid var(--primary, #1D64D8) !important;
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+
 :is(#ag-live-metrics-pill, .ag-live-metrics-pill)[data-ag-row-mode="bottom"] {
   flex: 0 0 auto !important;
   align-self: stretch !important;
   box-sizing: border-box !important;
   width: calc(100% - 8px) !important;
   max-width: calc(100% - 8px) !important;
-  height: 22px !important;
   min-height: 22px !important;
-  max-height: 22px !important;
+  height: auto !important;
   margin: 2px 4px 1px 4px !important;
   padding: 2px 8px 0 8px !important;
   justify-content: center !important;
@@ -115,7 +120,7 @@
 
 #antigravity\.agentSidePanelInputBox :is(#ag-live-metrics-pill, .ag-live-metrics-pill) .ag-ctx-compacted,
 :is(#ag-live-metrics-pill, .ag-live-metrics-pill) .ag-ctx-compacted {
-  color: #059669 !important;
+  color: #047857 !important;
   font-weight: 600 !important;
 }
 
@@ -223,18 +228,17 @@
   --ag-tt-hairline: rgba(15, 23, 42, 0.075);
   --ag-tt-ink: #0D0F12;
   --ag-tt-ink-2: #4B5563;
-  --ag-tt-ink-3: #8B94A3;
+  --ag-tt-ink-3: #646D7A;
   --ag-tt-track: rgba(15, 23, 42, 0.075);
   --ag-tt-chip-bg: rgba(15, 23, 42, 0.055);
-  --ag-tt-brand: #2B7FFF;
+  --ag-tt-brand: #1D64D8;
   --ag-tt-indigo: #6366F1;
-  --ag-tt-emerald: #059669;
+  --ag-tt-emerald: #047857;
   --ag-tt-mist: #CBD5E1;
   --ag-tt-slate: #94A3B8;
-  --ag-tt-lvl-color: #2B7FFF;
-  --ag-tt-lvl-new: #2B7FFF;
+  --ag-tt-lvl-color: #1D64D8;
+  --ag-tt-lvl-new: #1D64D8;
   --ag-tt-lvl-cache: #93C5FD;
-  --ag-tt-lvl-bg: rgba(43, 127, 255, 0.10);
 
   position: fixed;
   z-index: 2147483647;
@@ -280,17 +284,15 @@
 }
 
 #ag-live-metrics-tooltip .ag-tt-wrap.ag-tt-warn {
-  --ag-tt-lvl-color: #D97706;
-  --ag-tt-lvl-new: #D97706;
+  --ag-tt-lvl-color: #B45309;
+  --ag-tt-lvl-new: #B45309;
   --ag-tt-lvl-cache: #FCD34D;
-  --ag-tt-lvl-bg: rgba(217, 119, 6, 0.10);
 }
 
 #ag-live-metrics-tooltip .ag-tt-wrap.ag-tt-crit {
-  --ag-tt-lvl-color: #E11D48;
-  --ag-tt-lvl-new: #E11D48;
+  --ag-tt-lvl-color: #C81E3A;
+  --ag-tt-lvl-new: #C81E3A;
   --ag-tt-lvl-cache: #FB7185;
-  --ag-tt-lvl-bg: rgba(225, 29, 72, 0.085);
 }
 
 #ag-live-metrics-tooltip .ag-tt-hdr {
@@ -632,6 +634,7 @@
   display: inline-flex;
   align-items: center;
   gap: 3px;
+  min-height: 24px;
   padding: 2px 6px;
   border-radius: 5px;
   font-family: inherit !important;
@@ -643,6 +646,11 @@
   white-space: nowrap;
   flex-shrink: 0;
   transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+#ag-live-metrics-tooltip .ag-tt-btn-toggle:focus-visible {
+  outline: 2px solid var(--ag-tt-brand) !important;
+  outline-offset: 1px;
 }
 
 #ag-live-metrics-tooltip .ag-tt-btn-toggle:hover {
@@ -660,34 +668,31 @@
   --ag-tt-surface: #2C2C2C;
   --ag-tt-hairline: rgba(255, 255, 255, 0.08);
   --ag-tt-ink: #F5F5F5;
-  --ag-tt-ink-2: #B0B0B0;
-  --ag-tt-ink-3: #808080;
+  --ag-tt-ink-2: #B8B8B8;
+  --ag-tt-ink-3: #9DA3AE;
   --ag-tt-track: rgba(255, 255, 255, 0.09);
   --ag-tt-chip-bg: rgba(255, 255, 255, 0.075);
-  --ag-tt-brand: #4D8DF6;
+  --ag-tt-brand: #60A5FA;
   --ag-tt-brand-bg: rgba(77, 141, 246, 0.16);
   --ag-tt-indigo: #818CF8;
   --ag-tt-emerald: #34D399;
   --ag-tt-mist: #737373;
   --ag-tt-slate: #64748B;
-  --ag-tt-lvl-color: #4D8DF6;
+  --ag-tt-lvl-color: #60A5FA;
   --ag-tt-lvl-new: #93C5FD;
   --ag-tt-lvl-cache: #2C67C5;
-  --ag-tt-lvl-bg: rgba(77, 141, 246, 0.16);
 }
 
 :is(html[data-ag-theme-mode="dark"] body, body.dark) #ag-live-metrics-tooltip .ag-tt-wrap.ag-tt-warn {
   --ag-tt-lvl-color: #FBBF24;
   --ag-tt-lvl-new: #FDE68A;
   --ag-tt-lvl-cache: #D97706;
-  --ag-tt-lvl-bg: rgba(251, 191, 36, 0.14);
 }
 
 :is(html[data-ag-theme-mode="dark"] body, body.dark) #ag-live-metrics-tooltip .ag-tt-wrap.ag-tt-crit {
   --ag-tt-lvl-color: #FB7185;
   --ag-tt-lvl-new: #FDA4AF;
   --ag-tt-lvl-cache: #E11D48;
-  --ag-tt-lvl-bg: rgba(251, 113, 133, 0.14);
 }
 
 :is(html[data-ag-theme-mode="dark"] body, body.dark) #ag-live-metrics-tooltip .ag-tt-live-chip.is-slow {
@@ -751,9 +756,15 @@
   color: var(--foreground, #0D0D0D) !important;
 }
 
+.ag-turn-metrics > span:not(.ag-turn-model) {
+  flex-shrink: 0;
+}
+
 .ag-turn-metrics .ag-turn-model {
   font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "Inter", "PingFang SC", sans-serif) !important;
   font-weight: 500 !important;
+  min-width: 0;
+  flex: 0 1 auto;
   overflow: hidden;
   text-overflow: ellipsis;
 }

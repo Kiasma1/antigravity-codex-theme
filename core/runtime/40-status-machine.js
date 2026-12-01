@@ -35,6 +35,7 @@
   }
 
   function escapeStatusHtml(str) {
+    if (typeof escapeHtmlShared === 'function') return escapeHtmlShared(str);
     return String(str == null ? '' : str)
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')

@@ -414,20 +414,25 @@
     const pane = getPaneByKey(paneKey);
     const cid = pane ? pane.cid : paneKey === 'main' ? extractCascadeId() : '';
     const m = cid ? metricsByCid[cid] : null;
-    if (!m || !m.tooltipHtml) return null;
+    const ps = paneStates[paneKey];
+    const hasMetricsHtml = Boolean(m && m.tooltipHtml);
+    const hasDiagNote = Boolean(ps && ps.lastSnap && ps.lastSnap.noteHtml);
+    if (!hasMetricsHtml && !hasDiagNote) return null;
     const ownerChanged = window.__ag_tt_owner_pane !== paneKey;
     window.__ag_tt_owner_pane = paneKey;
     tt.setAttribute('data-ag-owner-pane', paneKey);
-    if (tt.getAttribute('data-ag-raw-tt') !== m.tooltipHtml) {
-      tt.setAttribute('data-ag-raw-tt', m.tooltipHtml);
-      tt.innerHTML = m.tooltipHtml;
+    const rawHtml = hasMetricsHtml
+      ? m.tooltipHtml
+      : '<div class="ag-tt-wrap"><div class="ag-tt-hd"><span class="ag-tt-live-chip"></span></div><div class="ag-tt-wait-note"></div></div>';
+    if (tt.getAttribute('data-ag-raw-tt') !== rawHtml) {
+      tt.setAttribute('data-ag-raw-tt', rawHtml);
+      tt.innerHTML = rawHtml;
       if (typeof window.__ag_quota_decorate_tt === 'function') {
         window.__ag_quota_decorate_tt(tt, pane ? pane.inputBox : null);
       }
     } else if (ownerChanged && typeof window.__ag_quota_decorate_tt === 'function') {
       window.__ag_quota_decorate_tt(tt, pane ? pane.inputBox : null);
     }
-    const ps = paneStates[paneKey];
     if (ps && ps.lastSnap) {
       const pill = document.getElementById(pane ? pane.pillId : 'ag-live-metrics-pill');
       syncTooltipLiveOverlay(tt, ps.lastSnap, pill, pane ? pane.inputBox : null);
@@ -571,6 +576,10 @@
       pill.id = pillId;
       pill.className = 'ag-live-metrics-pill';
       pill.setAttribute('data-ag-pane', paneKey);
+      pill.setAttribute('role', 'button');
+      pill.setAttribute('tabindex', '0');
+      pill.setAttribute('aria-expanded', 'false');
+      pill.setAttribute('aria-label', MODULES.i18n ? '实时用量与状态详情' : 'Live usage and status details');
       const textSpanId = paneKey === 'main' ? ' id="ag-live-metrics-text"' : '';
       pill.innerHTML = '<span' + textSpanId + ' class="ag-live-metrics-text"><span class="ag-ctx-pending-dot ag-dot-idle"></span></span>';
       const cachedM = cid ? metricsByCid[cid] : null;
@@ -658,11 +667,33 @@
           window.__ag_tt_pinned = false;
         }
         if (tt.getAttribute('data-visible') === '1') {
+          pill.setAttribute('aria-expanded', 'true');
           const ownerBox =
             (res.pane && res.pane.inputBox) ||
             (pill.closest && pill.closest('[id="' + SELECTORS.inputBoxId + '"]')) ||
             null;
           positionMetricsTooltip(pill, tt, ownerBox);
+        } else {
+          pill.setAttribute('aria-expanded', 'false');
+        }
+      });
+
+      pill.addEventListener('keydown', (e) => {
+        if (!e) return;
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          e.stopPropagation();
+          pill.click();
+        } else if (e.key === 'Escape') {
+          const tt = document.getElementById('ag-live-metrics-tooltip');
+          if (tt && tt.getAttribute('data-visible') === '1') {
+            e.preventDefault();
+            e.stopPropagation();
+            tt.removeAttribute('data-expanded');
+            tt.removeAttribute('data-visible');
+            window.__ag_tt_pinned = false;
+            pill.setAttribute('aria-expanded', 'false');
+          }
         }
       });
     }
