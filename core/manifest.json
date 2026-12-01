@@ -87,8 +87,8 @@
       "bytes": 23737
     },
     "runtime/00-head.js": {
-      "sha256": "d6c78e21d771e4895eba3fb21e8f893926984140e35ea7ffdf49a20c26419a1e",
-      "bytes": 21143
+      "sha256": "7702c5661ac2fe85097cdb9d9ffa75d63b488b0c6266cf8c058c40dddb4701b8",
+      "bytes": 21190
     },
     "runtime/10-guards.js": {
       "sha256": "b1072ab0f2a5377737107e080c97ce8d74d875d2299219aa9aeaa0db9a0c38df",

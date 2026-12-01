@@ -10,7 +10,7 @@ const src = fs.readFileSync(path.join(__dirname, 'custom.js'), 'utf8');
 // Extract and verify pure helper functions directly from user/custom.js without editing production exports
 const harnessCode = src.replace(
   /\n\s*if \(ctx && typeof ctx\.onCleanup/,
-  '\n  window.__testApi = { isManagedCommand, nextPonytailCommand, nextAdhdCommand, computeActiveTurnIndex, onGlobalKeyDown, fillComposerCommand };\n  if (ctx && typeof ctx.onCleanup'
+  '\n  window.__testApi = { isManagedCommand, nextPonytailCommand, nextAdhdCommand, computeActiveTurnIndex, extractTurnPromptInfo, formatPromptTooltip, onGlobalKeyDown, fillComposerCommand };\n  if (ctx && typeof ctx.onCleanup'
 );
 
 const cleanups = [];
@@ -87,11 +87,40 @@ assert.equal(api.isManagedCommand(''), true);
 assert.equal(api.isManagedCommand('  /ponytail   ULTRA '), true);
 assert.equal(api.isManagedCommand('fix login bug please'), false);
 
-// 2. Active turn index calculation
+// 2. Active turn index calculation + TurnSummary extraction & tooltip formatting
 assert.equal(api.computeActiveTurnIndex([], 180), -1);
 assert.equal(api.computeActiveTurnIndex([300, 700, 1100], 180), 0);
 assert.equal(api.computeActiveTurnIndex([-400, 120, 620], 180), 1);
 assert.equal(api.computeActiveTurnIndex([-900, -300, 150], 180), 2);
+
+{
+  const parsed = api.extractTurnPromptInfo({
+    startStepIndex: 0,
+    responsePreview: '## 总结\n第一行正文\n第二行忽略',
+    firstStep: {
+      step: {
+        case: 'userInput',
+        value: { userResponse: '我现在的额度是多少   各个模型\n请列出' }
+      }
+    }
+  });
+  assert.equal(parsed.preview, '我现在的额度是多少 各个模型 请列出');
+  assert.equal(parsed.replyPreview, '总结');
+  assert.equal(api.formatPromptTooltip(parsed.fullPrompt, parsed.replyPreview), '我现在的额度是多少 各个模型 请列出\n↳ 总结');
+
+  const fromItems = api.extractTurnPromptInfo({
+    firstStep: {
+      step: {
+        value: { items: [{ chunk: { case: 'text', value: 'chunk A ' } }, { chunk: { case: 'text', value: 'chunk B' } }] }
+      }
+    }
+  });
+  assert.equal(fromItems.preview, 'chunk A chunk B');
+  assert.equal(api.formatPromptTooltip(fromItems.fullPrompt, ''), 'chunk A chunk B');
+
+  const attachmentOnly = api.extractTurnPromptInfo({ firstStep: { step: { value: { images: [{}] } } } });
+  assert.equal(attachmentOnly.preview, '（图片 / 附件）');
+}
 
 // 3. Alt+ArrowUp/Down must NOT hijack Monaco editor, xterm terminal, or inputs
 {

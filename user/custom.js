@@ -51,6 +51,10 @@
   let cachedActiveIdx = -1;
   let isQnavOpen = false;
   let setQnavOpenFn = null;
+  let pendingJumpFlashTimer = null;
+  const turnSummaryCache = new Map();
+  const inflightTurnKeys = new Set();
+  const MAX_TURN_CACHE = 2000;
   const previewCache = typeof WeakMap !== 'undefined' ? new WeakMap() : null;
   const KEY_GUARD_SEL = '.monaco-editor, .monaco-diff-editor, .xterm, textarea, input';
 
@@ -103,6 +107,54 @@
       }
     }
     return active;
+  }
+
+  function cleanSingleLine(str, maxLen) {
+    const s = String(str || '').replace(/\s+/g, ' ').trim();
+    if (!s) return '';
+    return maxLen && s.length > maxLen ? s.slice(0, maxLen) + '…' : s;
+  }
+
+  function extractTurnPromptInfo(turnSummary) {
+    const val = turnSummary && turnSummary.firstStep && turnSummary.firstStep.step && turnSummary.firstStep.step.value;
+    let rawPrompt = '';
+    if (val) {
+      if (typeof val.userResponse === 'string' && val.userResponse.trim()) {
+        rawPrompt = val.userResponse;
+      } else if (Array.isArray(val.items) && val.items.length > 0) {
+        const parts = [];
+        for (let i = 0; i < val.items.length; i++) {
+          const ch = val.items[i] && val.items[i].chunk;
+          if (ch && ch.case === 'text' && typeof ch.value === 'string') {
+            parts.push(ch.value);
+          }
+        }
+        rawPrompt = parts.join('');
+      }
+      if (!rawPrompt && typeof val.query === 'string' && val.query.trim()) {
+        rawPrompt = val.query;
+      }
+    }
+    const normalizedPrompt = cleanSingleLine(rawPrompt, 0);
+    const preview = normalizedPrompt ? cleanSingleLine(normalizedPrompt, 80) : '（图片 / 附件）';
+    const rawReply = typeof (turnSummary && turnSummary.responsePreview) === 'string' ? turnSummary.responsePreview : '';
+    const firstReplyLine =
+      rawReply
+        .split(/\r?\n/)
+        .map((line) => line.replace(/^[#>*`\-\s]+/, '').replace(/\*\*|__|`/g, '').trim())
+        .find(Boolean) || '';
+    const replyPreview = cleanSingleLine(firstReplyLine, 96);
+    return {
+      fullPrompt: normalizedPrompt || '（图片 / 附件）',
+      preview,
+      replyPreview
+    };
+  }
+
+  function formatPromptTooltip(fullPrompt, replyPreview) {
+    const head = cleanSingleLine(fullPrompt, 320) || '（图片 / 附件）';
+    const reply = cleanSingleLine(replyPreview, 96);
+    return reply ? head + '\n↳ ' + reply : head;
   }
 
   function isModalOpen() {
@@ -457,7 +509,87 @@
     return isElementVisible(fallback) ? fallback : null;
   }
 
-  // shortcut: reads mounted DOM user bubbles only; if Antigravity virtualizes very old turns out of DOM, upgrade to query SQLite via user daemon
+  function getReactFiber(el) {
+    if (!el || typeof el !== 'object') return null;
+    const keys = Object.keys(el);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      if (k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$')) {
+        return el[k] || null;
+      }
+    }
+    return null;
+  }
+
+  function findNativeNavigatorContext(paneEl) {
+    if (!paneEl) return null;
+    try {
+      const anchor = paneEl.querySelector('[data-testid="autoscroll-viewport"]') || paneEl;
+      let f = getReactFiber(anchor);
+      for (let d = 0; f && d < 24; d++, f = f.return) {
+        const mp = f.memoizedProps;
+        if (mp && Array.isArray(mp.turns) && typeof mp.fetchTurns === 'function') {
+          return {
+            conversationId: String(mp.conversationId || paneEl.getAttribute('data-cascade-id') || '').trim(),
+            turns: mp.turns,
+            fetchTurns: mp.fetchTurns,
+            navigateTo: typeof mp.navigateTo === 'function' ? mp.navigateTo : null
+          };
+        }
+      }
+    } catch {}
+    return null;
+  }
+
+  let fetchTurnsFailedUntil = 0;
+
+  function ensureTurnSummariesLoaded(navCtx) {
+    if (disposed || !navCtx || !navCtx.conversationId || !Array.isArray(navCtx.turns)) return;
+    if (Date.now() < fetchTurnsFailedUntil) return;
+    const cid = navCtx.conversationId;
+    const missing = [];
+    for (let i = 0; i < navCtx.turns.length; i++) {
+      const stepIdx = Number(navCtx.turns[i] && navCtx.turns[i].startStepIndex);
+      if (!Number.isInteger(stepIdx) || stepIdx < 0) continue;
+      const key = cid + ':' + stepIdx;
+      if (!turnSummaryCache.has(key) && !inflightTurnKeys.has(key)) {
+        missing.push(stepIdx);
+      }
+    }
+    if (missing.length === 0) return;
+
+    const reqKeys = missing.map((s) => cid + ':' + s);
+    for (let i = 0; i < reqKeys.length; i++) inflightTurnKeys.add(reqKeys[i]);
+
+    Promise.resolve()
+      .then(() => navCtx.fetchTurns({ conversationId: cid, stepIndices: missing }))
+      .then((res) => {
+        for (let i = 0; i < reqKeys.length; i++) inflightTurnKeys.delete(reqKeys[i]);
+        if (disposed || !res) return;
+        const list = Array.isArray(res.turns) ? res.turns : [];
+        let added = 0;
+        for (let i = 0; i < list.length; i++) {
+          const item = list[i];
+          const stepIdx = Number(item && item.startStepIndex);
+          if (!Number.isInteger(stepIdx)) continue;
+          const key = cid + ':' + stepIdx;
+          if (turnSummaryCache.size >= MAX_TURN_CACHE) {
+            const firstKey = turnSummaryCache.keys().next().value;
+            if (firstKey !== undefined) turnSummaryCache.delete(firstKey);
+          }
+          turnSummaryCache.set(key, extractTurnPromptInfo(item));
+          added += 1;
+        }
+        if (added > 0) {
+          scheduleRenderAll();
+        }
+      })
+      .catch(() => {
+        for (let i = 0; i < reqKeys.length; i++) inflightTurnKeys.delete(reqKeys[i]);
+        fetchTurnsFailedUntil = Date.now() + 10000;
+      });
+  }
+
   function collectUserMessages(paneEl) {
     if (!paneEl) return [];
     let raw = Array.from(paneEl.querySelectorAll('[data-testid="user-message-content"]'));
@@ -489,14 +621,90 @@
       if (!nested) dedup.push(el);
     }
     return dedup.map((el, idx) => {
-      let preview = previewCache ? previewCache.get(el) : undefined;
-      if (preview === undefined) {
-        const text = String(el.textContent || '').replace(/\s+/g, ' ').trim();
-        preview = text ? (text.length > 56 ? text.slice(0, 56) + '…' : text) : '（图片 / 附件）';
-        if (previewCache) previewCache.set(el, preview);
+      let cached = previewCache ? previewCache.get(el) : undefined;
+      if (cached === undefined) {
+        const text = cleanSingleLine(el.textContent, 0);
+        cached = {
+          fullPrompt: text || '（图片 / 附件）',
+          preview: text ? cleanSingleLine(text, 80) : '（图片 / 附件）'
+        };
+        if (previewCache) previewCache.set(el, cached);
       }
-      return { el, idx, preview };
+      return {
+        el,
+        idx,
+        stepIndex: null,
+        fullPrompt: cached.fullPrompt,
+        preview: cached.preview,
+        replyPreview: '',
+        tooltip: formatPromptTooltip(cached.fullPrompt, '')
+      };
     });
+  }
+
+  function findMountedBubbleForPrompt(paneEl, fullPrompt) {
+    if (!paneEl || !fullPrompt || fullPrompt === '（图片 / 附件）') return null;
+    const domItems = collectUserMessages(paneEl);
+    const needle = cleanSingleLine(fullPrompt, 0);
+    if (!needle) return null;
+    for (let i = domItems.length - 1; i >= 0; i--) {
+      if (domItems[i].fullPrompt === needle) return domItems[i].el;
+    }
+    const shortNeedle = needle.slice(0, 36);
+    if (shortNeedle.length >= 6) {
+      for (let i = domItems.length - 1; i >= 0; i--) {
+        if (domItems[i].fullPrompt.startsWith(shortNeedle)) return domItems[i].el;
+      }
+    }
+    return null;
+  }
+
+  function buildFullOutlineItems(paneEl, navCtx) {
+    const cid = navCtx.conversationId;
+    const turns = navCtx.turns;
+    const domItems = collectUserMessages(paneEl);
+    const domByNorm = new Map();
+    for (let i = 0; i < domItems.length; i++) {
+      const key = domItems[i].fullPrompt;
+      if (key && key !== '（图片 / 附件）' && !domByNorm.has(key)) {
+        domByNorm.set(key, domItems[i].el);
+      }
+    }
+
+    const items = [];
+    for (let i = 0; i < turns.length; i++) {
+      const stepIdx = Number(turns[i] && turns[i].startStepIndex);
+      const cacheKey = cid + ':' + stepIdx;
+      const info = turnSummaryCache.get(cacheKey);
+      let fullPrompt = info ? info.fullPrompt : '';
+      let preview = info ? info.preview : '';
+      let replyPreview = info ? info.replyPreview : '';
+      let matchedEl = fullPrompt ? domByNorm.get(fullPrompt) || null : null;
+
+      // Before fetchTurns completes, fill trailing turns directly from mounted DOM bubbles for zero flicker
+      if (!info && domItems.length > 0) {
+        const tailIdx = domItems.length - (turns.length - i);
+        if (tailIdx >= 0 && tailIdx < domItems.length) {
+          fullPrompt = domItems[tailIdx].fullPrompt;
+          preview = domItems[tailIdx].preview;
+          matchedEl = domItems[tailIdx].el;
+        }
+      }
+      if (!preview) {
+        preview = '第 ' + (i + 1) + ' 轮提问…';
+        fullPrompt = preview;
+      }
+      items.push({
+        el: matchedEl,
+        idx: i,
+        stepIndex: Number.isInteger(stepIdx) ? stepIdx : null,
+        fullPrompt,
+        preview,
+        replyPreview,
+        tooltip: formatPromptTooltip(fullPrompt, replyPreview)
+      });
+    }
+    return items;
   }
 
   function renderQnavList(root) {
@@ -511,7 +719,7 @@
       btn.type = 'button';
       btn.className = 'ag-qnav-item';
       btn.setAttribute('data-idx', String(i));
-      btn.title = it.preview;
+      btn.title = it.tooltip || it.preview;
 
       const idxSpan = document.createElement('span');
       idxSpan.className = 'ag-qnav-idx';
@@ -519,8 +727,6 @@
 
       const txtSpan = document.createElement('span');
       txtSpan.className = 'ag-qnav-txt';
-      // Exempt from codex-theme i18n engine so English user prompts stay verbatim
-      txtSpan.setAttribute('data-testid', 'conversation-navigator-turn');
       txtSpan.textContent = it.preview;
 
       btn.appendChild(idxSpan);
@@ -608,22 +814,79 @@
     }, 1250);
   }
 
+  function scheduleCrossPageFlash(paneEl, fullPrompt) {
+    if (pendingJumpFlashTimer) {
+      clearInterval(pendingJumpFlashTimer);
+      pendingJumpFlashTimer = null;
+    }
+    if (!paneEl || !fullPrompt) return;
+    let attempts = 0;
+    pendingJumpFlashTimer = setInterval(() => {
+      attempts += 1;
+      if (disposed || attempts > 16 || !paneEl.isConnected) {
+        clearInterval(pendingJumpFlashTimer);
+        pendingJumpFlashTimer = null;
+        return;
+      }
+      const targetEl = findMountedBubbleForPrompt(paneEl, fullPrompt);
+      if (targetEl) {
+        clearInterval(pendingJumpFlashTimer);
+        pendingJumpFlashTimer = null;
+        flashMessageTarget(targetEl);
+      }
+    }, 120);
+  }
+
   function jumpToOutlineIndex(idx, announce) {
     const item = cachedOutlineItems[idx];
-    if (!item || !item.el || !item.el.isConnected) return;
+    if (!item) return;
+    const pane = getActiveConversationPane();
+    const liveEl =
+      (item.el && item.el.isConnected ? item.el : null) ||
+      (pane ? findMountedBubbleForPrompt(pane, item.fullPrompt) : null);
     const reduceMotion = Boolean(
       typeof window !== 'undefined' &&
         typeof window.matchMedia === 'function' &&
         window.matchMedia('(prefers-reduced-motion: reduce)').matches
     );
-    try {
-      item.el.scrollIntoView({ behavior: reduceMotion ? 'auto' : 'smooth', block: 'center' });
-    } catch {
+
+    if (liveEl) {
       try {
-        item.el.scrollIntoView(true);
+        liveEl.scrollIntoView({ behavior: reduceMotion ? 'auto' : 'smooth', block: 'center' });
+      } catch {
+        try {
+          liveEl.scrollIntoView(true);
+        } catch {}
+      }
+      flashMessageTarget(liveEl);
+    } else if (pane) {
+      let jumped = false;
+      try {
+        const nativeBtn = pane.querySelector(
+          '[data-testid="conversation-navigator"] button[data-testid="conversation-navigator-turn"][data-turn-index="' +
+            idx +
+            '"]'
+        );
+        if (nativeBtn && typeof nativeBtn.click === 'function') {
+          nativeBtn.click();
+          jumped = true;
+        }
       } catch {}
+      if (!jumped && item.stepIndex !== null) {
+        const navCtx = findNativeNavigatorContext(pane);
+        if (navCtx && typeof navCtx.navigateTo === 'function') {
+          try {
+            navCtx.navigateTo(item.stepIndex);
+            jumped = true;
+          } catch {}
+        }
+      }
+      if (!jumped) return;
+      scheduleCrossPageFlash(pane, item.fullPrompt);
+    } else {
+      return;
     }
-    flashMessageTarget(item.el);
+
     cachedActiveIdx = idx;
     applyQnavActiveDom(idx, false);
     if (announce) {
@@ -665,14 +928,31 @@
     }
   }
 
+  function getCurrentActiveTurnIdx(pane, items) {
+    if (!pane || !Array.isArray(items) || items.length === 0) return -1;
+    try {
+      const activeNativeBtn = pane.querySelector(
+        '[data-testid="conversation-navigator"] button[data-testid="conversation-navigator-turn"][data-active="true"], [data-testid="conversation-navigator"] button[data-testid="conversation-navigator-turn"][aria-current="true"]'
+      );
+      if (activeNativeBtn) {
+        const nativeIdx = Number(activeNativeBtn.getAttribute('data-turn-index'));
+        if (Number.isInteger(nativeIdx) && nativeIdx >= 0 && nativeIdx < items.length) {
+          return nativeIdx;
+        }
+      }
+    } catch {}
+    const pr = pane.getBoundingClientRect();
+    const anchorY = pr.top + Math.min(180, pr.height * 0.34);
+    const tops = items.map((it) => (it.el && it.el.isConnected ? it.el.getBoundingClientRect().top : Infinity));
+    const idx = computeActiveTurnIndex(tops, anchorY);
+    return idx >= 0 ? idx : items.length - 1;
+  }
+
   function syncQnavActiveState(scrollPanelItem = false) {
     if (disposed || cachedOutlineItems.length < 2) return;
     const pane = getActiveConversationPane();
     if (!pane) return;
-    const pr = pane.getBoundingClientRect();
-    const anchorY = pr.top + Math.min(180, pr.height * 0.34);
-    const tops = cachedOutlineItems.map((it) => (it.el.isConnected ? it.el.getBoundingClientRect().top : Infinity));
-    const nextIdx = computeActiveTurnIndex(tops, anchorY);
+    const nextIdx = getCurrentActiveTurnIdx(pane, cachedOutlineItems);
     if (nextIdx !== cachedActiveIdx || scrollPanelItem) {
       cachedActiveIdx = nextIdx;
       applyQnavActiveDom(nextIdx, scrollPanelItem);
@@ -702,23 +982,34 @@
       return;
     }
 
-    let rawNodes = pane.querySelectorAll('[data-testid="user-message-content"]');
-    let selTag = 'u';
-    if (rawNodes.length === 0) {
-      rawNodes = pane.querySelectorAll('.agy-user-bubble');
-      selTag = 'b';
+    const navCtx = findNativeNavigatorContext(pane);
+    let items;
+    if (navCtx && Array.isArray(navCtx.turns) && navCtx.turns.length >= 2) {
+      ensureTurnSummariesLoaded(navCtx);
+      items = buildFullOutlineItems(pane, navCtx);
+      lastOutlinePaneEl = pane;
+      lastBubbleQuickSig = 'nav:' + navCtx.conversationId + ':' + navCtx.turns.length;
+    } else {
+      let rawNodes = pane.querySelectorAll('[data-testid="user-message-content"]');
+      let selTag = 'u';
+      if (rawNodes.length === 0) {
+        rawNodes = pane.querySelectorAll('.agy-user-bubble');
+        selTag = 'b';
+      }
+      const lastNode = rawNodes.length > 0 ? rawNodes[rawNodes.length - 1] : null;
+      const quickSig = selTag + ':' + rawNodes.length + ':' + (lastNode ? String(lastNode.textContent || '').length : 0);
+      items =
+        lastOutlinePaneEl === pane &&
+        quickSig === lastBubbleQuickSig &&
+        cachedOutlineItems.length > 0 &&
+        cachedOutlineItems[cachedOutlineItems.length - 1].el &&
+        cachedOutlineItems[cachedOutlineItems.length - 1].el.isConnected
+          ? cachedOutlineItems
+          : collectUserMessages(pane);
+      lastOutlinePaneEl = pane;
+      lastBubbleQuickSig = quickSig;
     }
-    const lastNode = rawNodes.length > 0 ? rawNodes[rawNodes.length - 1] : null;
-    const quickSig = selTag + ':' + rawNodes.length + ':' + (lastNode ? String(lastNode.textContent || '').length : 0);
-    const items =
-      lastOutlinePaneEl === pane &&
-      quickSig === lastBubbleQuickSig &&
-      cachedOutlineItems.length > 0 &&
-      cachedOutlineItems[cachedOutlineItems.length - 1].el.isConnected
-        ? cachedOutlineItems
-        : collectUserMessages(pane);
-    lastOutlinePaneEl = pane;
-    lastBubbleQuickSig = quickSig;
+
     cachedOutlineItems = items;
     if (items.length < 2) {
       if (isQnavOpen && setQnavOpenFn) setQnavOpenFn(false);
@@ -739,7 +1030,7 @@
     root.style.top = centerTop + 'px';
     root.style.transform = 'translateY(-50%)';
 
-    const sig = items.length + '|' + items.map((it) => it.preview).join('\u0001');
+    const sig = items.length + '|' + items.map((it) => it.preview + '\u0002' + (it.replyPreview || '')).join('\u0001');
     const outlineChanged = sig !== lastOutlineSig;
     if (outlineChanged) {
       lastOutlineSig = sig;
@@ -794,17 +1085,21 @@
 
     const pane = getActiveConversationPane();
     if (!pane) return;
-    const items = collectUserMessages(pane);
+    const navCtx = findNativeNavigatorContext(pane);
+    let items;
+    if (navCtx && Array.isArray(navCtx.turns) && navCtx.turns.length >= 2) {
+      ensureTurnSummariesLoaded(navCtx);
+      items = buildFullOutlineItems(pane, navCtx);
+    } else {
+      items = collectUserMessages(pane);
+    }
     if (items.length < 2) return;
     cachedOutlineItems = items;
 
     e.preventDefault();
     e.stopPropagation();
 
-    const pr = pane.getBoundingClientRect();
-    const anchorY = pr.top + Math.min(180, pr.height * 0.34);
-    const tops = items.map((it) => it.el.getBoundingClientRect().top);
-    const curIdx = computeActiveTurnIndex(tops, anchorY);
+    const curIdx = getCurrentActiveTurnIdx(pane, items);
     const nextIdx =
       e.key === 'ArrowUp' ? Math.max(0, curIdx - 1) : Math.min(items.length - 1, curIdx + 1);
     jumpToOutlineIndex(nextIdx, true);
@@ -919,6 +1214,7 @@
       if (obsTimer) clearTimeout(obsTimer);
       if (toastTimer) clearTimeout(toastTimer);
       if (qnavLeaveTimer) clearTimeout(qnavLeaveTimer);
+      if (pendingJumpFlashTimer) clearInterval(pendingJumpFlashTimer);
       if (scrollRaf && typeof cancelAnimationFrame === 'function') {
         try {
           cancelAnimationFrame(scrollRaf);
