@@ -13,7 +13,7 @@ Google Antigravity（`2.30.x` – `2.37+`）桌面端增强插件，通过本地
 - **内置 `user/` 实用扩展**（在 **设置 → Codex 主题** 或 `user/config.json` 中可随时开关 `customCss` / `customJs`）：
   - **配额清晰化**（[user/custom.css](user/custom.css)）：所有额度百分比加上 `剩` 前缀并改用绿/黄/红电量语义，消除 `0%` / `100%` 误读。
   - **全量提问目录**（[user/custom.js](user/custom.js)）：右侧 300px 悬停大纲，通过宿主原生接口加载全量历史轮次（不再受「加载更早消息」分页限制），支持点击与 `Alt+↑/↓` 跨分页直跳高亮、悬停查看 1 行 AI 回复摘要，并自动避让 Monaco 编辑器与终端。
-  - **会话模式胶囊 `Ponytail` / `ADHD`**（[user/custom.js](user/custom.js)、[user/session-modes-daemon.mjs](user/session-modes-daemon.mjs)）：适配 Antigravity 行为插件 [Ponytail](https://github.com/DietrichGebert/ponytail)（极简最小改动模式，绿灯后缀 `·U` / `·L` 对应 `ultra` / `lite`）与 [I Have ADHD](https://github.com/ayghri/i-have-adhd)（ADHD 友好行动导向输出）。常驻侧栏设置行右侧，点击可循环填入切换指令（`/ponytail full → ultra → lite → stop`、`/i-have-adhd ↔ stop adhd mode`，有未发草稿时拒绝覆盖）；运行 `node user/session-modes-daemon.mjs` 后实时读取当前会话 SQLite 与插件启用状态点亮绿/灰灯，未运行后台时仍可直接点击填指令。
+  - **会话模式胶囊 `Ponytail` / `ADHD`**（[user/custom.js](user/custom.js)、[core/daemon/session-modes.mjs](core/daemon/session-modes.mjs)）：适配 Antigravity 行为插件 [Ponytail](https://github.com/DietrichGebert/ponytail)（极简最小改动模式，绿灯后缀 `·U` / `·L` 对应 `ultra` / `lite`）与 [I Have ADHD](https://github.com/ayghri/i-have-adhd)（ADHD 友好行动导向输出）。常驻侧栏设置行右侧，已内置在主后台随 `install` 自动运行（无需额外守护进程）：自动读取当前会话 `<user_rules>`、历史指令与插件启用状态点亮绿/灰灯，点击可循环填入切换指令（`/ponytail full → ultra → lite → stop`、`/i-have-adhd ↔ stop adhd mode`，有未发草稿时拒绝覆盖）。
 
 ## 核心功能
 

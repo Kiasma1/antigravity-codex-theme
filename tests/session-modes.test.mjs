@@ -4,22 +4,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
-  parseProto,
   parseSessionModesState,
   readConversationSessionModes,
   readGlobalPluginFlags,
-  getDbSignature
-} from './session-modes-daemon.mjs';
+  getDbSignature,
+  createSessionModesReader
+} from '../core/daemon/session-modes.mjs';
 
-test('session-modes-daemon: parseProto handles null/empty buffers safely', () => {
-  assert.equal(parseProto(null).size, 0);
-  assert.equal(parseProto(Buffer.alloc(0)).size, 0);
-  // field 1 varint 42 -> 0x08 0x2a
-  const fields = parseProto(Buffer.from([0x08, 0x2a]));
-  assert.equal(fields.get(1), 42);
-});
-
-test('session-modes-daemon: parseSessionModesState respects plugin-disabled even when chat history has slash commands', () => {
+test('session-modes: parseSessionModesState respects plugin-disabled even when chat history has slash commands', () => {
   const disabledFlags = {
     ponytail: { installed: true, enabled: false, hasRule: true },
     adhd: { installed: true, enabled: false, hasRule: true }
@@ -38,7 +30,7 @@ test('session-modes-daemon: parseSessionModesState respects plugin-disabled even
   assert.equal(state.adhd.source, 'plugin-disabled');
 });
 
-test('session-modes-daemon: parseSessionModesState tracks level switches and stop commands when enabled', () => {
+test('session-modes: parseSessionModesState tracks level switches, stop commands, and ignores inline backticks', () => {
   const enabledFlags = {
     ponytail: { installed: true, enabled: true, hasRule: true },
     adhd: { installed: true, enabled: true, hasRule: true }
@@ -61,14 +53,14 @@ test('session-modes-daemon: parseSessionModesState tracks level switches and sto
 
   const state3 = parseSessionModesState({
     userRulesBlock: '',
-    userMessages: [{ text: '/ponytail ultra' }, { text: '讨论一下 `stop ponytail` 和 `normal mode` 的文档' }],
+    userMessages: [{ text: '/ponytail ultra' }, { text: '讨论 `stop ponytail` 和 `normal mode` 的文档' }],
     globalFlags: enabledFlags
   });
   assert.deepEqual(state3.ponytail, { active: true, level: 'ultra', source: 'chat-on' });
   assert.equal(state3.adhd.active, true);
 });
 
-test('session-modes-daemon: readConversationSessionModes returns null on transient SQLITE_BUSY error (no cache poisoning)', () => {
+test('session-modes: readConversationSessionModes returns null on transient SQLITE_BUSY error (no cache poisoning)', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-sm-test-'));
   try {
     const fakeBusyDb = {
@@ -76,14 +68,13 @@ test('session-modes-daemon: readConversationSessionModes returns null on transie
         throw new Error('SQLITE_BUSY: database is locked');
       }
     };
-    const res = readConversationSessionModes(fakeBusyDb, tmpDir);
-    assert.equal(res, null);
+    assert.equal(readConversationSessionModes(fakeBusyDb, tmpDir), null);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
 
-test('session-modes-daemon: readGlobalPluginFlags and getDbSignature read config & db files accurately', () => {
+test('session-modes: readGlobalPluginFlags, getDbSignature, and createSessionModesReader cache accurately', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-sm-cfg-'));
   try {
     fs.mkdirSync(path.join(tmpDir, 'plugins', 'ponytail', 'rules'), { recursive: true });
@@ -101,6 +92,15 @@ test('session-modes-daemon: readGlobalPluginFlags and getDbSignature read config
 
     const cid = '11111111-2222-3333-4444-555555555555';
     assert.equal(getDbSignature(cid, tmpDir), '');
+    const reader = createSessionModesReader({ getDatabaseSync: () => null, configRoot: tmpDir });
+    const res1 = reader.getSessionModes(cid, tmpDir);
+    assert.equal(res1.modes.ponytail.active, true);
+    assert.equal(res1.modes.ponytail.source, 'global');
+    assert.equal(res1.modes.adhd.active, false);
+    assert.equal(res1.modes.adhd.source, 'plugin-disabled');
+    // Invalid UUID rejected
+    assert.equal(reader.getSessionModes('../etc/passwd', tmpDir), null);
+
     fs.writeFileSync(path.join(tmpDir, `${cid}.db`), 'dummy', 'utf8');
     assert.ok(getDbSignature(cid, tmpDir).includes('|0'));
   } finally {

@@ -37,6 +37,7 @@ const promptSuggestMod = await loadOptionalModule('daemon/prompt-suggest.mjs');
 const activityPreviewsMod = await loadOptionalModule('daemon/activity-previews.mjs');
 
 const usageAnalyticsMod = await loadOptionalModule('daemon/usage-analytics.mjs');
+const sessionModesMod = await loadOptionalModule('daemon/session-modes.mjs');
 
 const parseProto = protoMod?.parseProto || null;
 const parseGenMetadataRow = protoMod?.parseGenMetadataRow || null;
@@ -91,6 +92,12 @@ const usageAnalyticsReader = usageAnalyticsMod
     })
   : null;
 
+const sessionModesReader = sessionModesMod
+  ? sessionModesMod.createSessionModesReader({
+      getDatabaseSync: () => DatabaseSync
+    })
+  : null;
+
 let activePidLock = null;
 let syncTimer = null;
 let daemonStopping = false;
@@ -134,6 +141,7 @@ const cdpManager = createCdpManager({
   promptSuggester,
   activityPreviewReader,
   usageAnalyticsReader,
+  sessionModesReader,
   hasSqlite: () => Boolean(DatabaseSync && sqliteMetricsMod),
   runOnce: cliOpts.runOnce,
   safeMode: cliOpts.safeMode,

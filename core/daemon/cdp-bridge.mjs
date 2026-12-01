@@ -372,6 +372,7 @@ export function createCdpManager({
   activityPreviewReader = null,
   cdpRelaunchCtrl: customRelaunchCtrl = null,
   usageAnalyticsReader = null,
+  sessionModesReader = null,
   hasSqlite,
   runOnce = false,
   safeMode = false,
@@ -806,6 +807,31 @@ export function createCdpManager({
           }
         };
 
+        let lastSessionModesCid = '';
+        let lastSessionModesSig = '';
+        const pushSessionModesForCid = async (cid, force = false) => {
+          if (isSwarmIframe || !hostConfirmed || !sessionModesReader || !cid) return;
+          const cleanCid = String(cid).trim();
+          if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(cleanCid)) return;
+          lastSessionModesCid = cleanCid;
+          const res = sessionModesReader.getSessionModes(cleanCid, endpoint.conversationsDir);
+          if (!res) return;
+          if (!force && res.sig === lastSessionModesSig) return;
+          const expr = `(() => {
+            const cid = ${JSON.stringify(cleanCid)};
+            const modes = ${JSON.stringify(res.modes)};
+            window.__ag_session_modes_by_cid = window.__ag_session_modes_by_cid || {};
+            window.__ag_session_modes_by_cid[cid] = modes;
+            if (typeof window.__ag_set_session_modes === 'function') {
+              window.__ag_set_session_modes(cid, modes);
+            }
+          })()`;
+          const evalRes = await send('Runtime.evaluate', { expression: expr, returnByValue: false });
+          if (evalRes && !evalRes.error) {
+            lastSessionModesSig = res.sig;
+          }
+        };
+
         const checkAndInject = async () => {
           if (!hostConfirmed || !checkLockOwnership()) return;
           try {
@@ -822,6 +848,10 @@ export function createCdpManager({
             if (checkRes?.result?.result?.value !== true) {
               await inject();
               await syncMetricsForSession(true);
+            }
+            const modeCid = lastSessionModesCid || activeCascadeIds[0] || '';
+            if (modeCid) {
+              await pushSessionModesForCid(modeCid, false);
             }
           } catch {}
         };
@@ -872,6 +902,7 @@ export function createCdpManager({
               await send('Runtime.addBinding', { name: '__agRequestPromptSuggestion' });
               await send('Runtime.addBinding', { name: '__agRequestActivityPreviews' });
               await send('Runtime.addBinding', { name: '__agRequestUsageAnalytics' });
+              await send('Runtime.addBinding', { name: '__agRequestSessionModes' });
               await send('Runtime.addBinding', { name: '__agGetSettingsState' });
               await send('Runtime.addBinding', { name: '__agUpdateSettings' });
               await send('Runtime.addBinding', { name: '__agOpenExternalUrl' });
@@ -1053,6 +1084,14 @@ export function createCdpManager({
                   await replyUsageAnalytics({ ok: false, error: err?.message || 'Usage scan failed' });
                 }
               })();
+              return;
+            }
+            if (msg.method === 'Runtime.bindingCalled' && msg.params?.name === '__agRequestSessionModes') {
+              if (isSwarmIframe || !hostConfirmed) return;
+              const reqCid = String(msg.params.payload || '').trim();
+              if (reqCid) {
+                void pushSessionModesForCid(reqCid, true);
+              }
               return;
             }
             if (msg.method === 'Runtime.bindingCalled' && msg.params?.name === '__agOpenExternalUrl') {
