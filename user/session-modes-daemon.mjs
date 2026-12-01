@@ -165,7 +165,7 @@ export function parseSessionModesState({ userRulesBlock = '', userMessages = [],
     }
 
     if (!rawText) continue;
-    const cleaned = rawText.replace(/```[\s\S]*?```/g, ' ');
+    const cleaned = rawText.replace(/```[\s\S]*?```/g, ' ').replace(/`[^`\n]+`/g, ' ');
     RE_MODE_CMD.lastIndex = 0;
     let m;
     while ((m = RE_MODE_CMD.exec(cleaned)) !== null) {
@@ -510,20 +510,19 @@ export async function startSessionModesDaemon({ runOnce = false } = {}) {
 
         const syncTarget = async (force = false) => {
           if (!hostConfirmed) return;
-          let cid = activeCid;
-          if (!cid || force) {
-            const cidRes = await send('Runtime.evaluate', {
-              expression: DETECT_ACTIVE_CID_EXPR,
-              returnByValue: true
-            });
-            cid = String(cidRes?.result?.result?.value || '').trim();
-            activeCid = cid;
-          }
+          const cidRes = await send('Runtime.evaluate', {
+            expression: DETECT_ACTIVE_CID_EXPR,
+            returnByValue: true
+          });
+          const detectedCid = String(cidRes?.result?.result?.value || '').trim();
+          const cid = detectedCid || activeCid;
+          const cidChanged = Boolean(cid && cid !== activeCid);
+          activeCid = cid;
           if (!cid) {
             lastPushedSig = '';
             return;
           }
-          await pushForCid(cid, force);
+          await pushForCid(cid, force || cidChanged);
         };
 
         ws.addEventListener('open', async () => {

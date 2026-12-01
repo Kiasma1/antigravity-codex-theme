@@ -10,7 +10,7 @@ const src = fs.readFileSync(path.join(__dirname, 'custom.js'), 'utf8');
 // Extract and verify pure helper functions directly from user/custom.js without editing production exports
 const harnessCode = src.replace(
   /\n\s*if \(ctx && typeof ctx\.onCleanup/,
-  '\n  window.__testApi = { isManagedCommand, nextPonytailCommand, nextAdhdCommand, computeActiveTurnIndex, extractTurnPromptInfo, formatPromptTooltip, onGlobalKeyDown, fillComposerCommand };\n  if (ctx && typeof ctx.onCleanup'
+  '\n  window.__testApi = { isManagedCommand, nextPonytailCommand, nextAdhdCommand, computeActiveTurnIndex, extractTurnPromptInfo, formatPromptTooltip, applyLocalChatModeCommands, onGlobalKeyDown, fillComposerCommand };\n  if (ctx && typeof ctx.onCleanup'
 );
 
 const cleanups = [];
@@ -120,6 +120,27 @@ assert.equal(api.computeActiveTurnIndex([-900, -300, 150], 180), 2);
 
   const attachmentOnly = api.extractTurnPromptInfo({ firstStep: { step: { value: { images: [{}] } } } });
   assert.equal(attachmentOnly.preview, '（图片 / 附件）');
+
+  // Client-side chat mode command overlay: upgrades stale rule->full to ultra even if daemon stopped, ignores inline code
+  const staleDaemon = {
+    ponytail: { active: true, level: 'full', source: 'rule' },
+    adhd: { active: true, source: 'rule' }
+  };
+  const upgraded = api.applyLocalChatModeCommands(staleDaemon, [
+    '不要误判 `stop ponytail` 和 `normal mode`',
+    '/ponytail ultra',
+    '继续下一步'
+  ]);
+  assert.deepEqual({ ...upgraded.ponytail }, { active: true, level: 'ultra', source: 'chat-on' });
+  assert.deepEqual({ ...upgraded.adhd }, { active: true, source: 'rule' });
+
+  const disabledBase = {
+    ponytail: { active: false, level: '', source: 'plugin-disabled' },
+    adhd: { active: true, source: 'rule' }
+  };
+  const keptDisabled = api.applyLocalChatModeCommands(disabledBase, ['/ponytail ultra', 'stop adhd mode']);
+  assert.equal(keptDisabled.ponytail.source, 'plugin-disabled');
+  assert.deepEqual({ ...keptDisabled.adhd }, { active: false, source: 'chat-off' });
 }
 
 // 3. Alt+ArrowUp/Down must NOT hijack Monaco editor, xterm terminal, or inputs

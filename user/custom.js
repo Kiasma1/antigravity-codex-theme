@@ -21,6 +21,8 @@
   const PONYTAIL_CYCLE = ['/ponytail full', '/ponytail ultra', '/ponytail lite', 'stop ponytail'];
   const ADHD_CYCLE = ['stop adhd mode', '/i-have-adhd'];
   const MANAGED_COMMANDS = new Set([...PONYTAIL_CYCLE, '/ponytail off', ...ADHD_CYCLE]);
+  const RE_MODE_CMD =
+    /(?:^|[\s,.;:!?，。；：！？"'“”‘’「」『』()（）])(?:(\/ponytail)(?:\s+(lite|full|ultra|off))?(?=$|[\s,.;:!?，。；：！？"'“”‘’「」『』()（）])|(\/i-have-adhd)(?=$|[\s,.;:!?，。；：！？"'“”‘’「」『』()（）])|(stop\s+ponytail)(?=$|[\s,.;:!?，。；：！？"'“”‘’「」『』()（）])|(stop\s+adhd(?:\s+mode)?)(?=$|[\s,.;:!?，。；：！？"'“”‘’「」『』()（）])|(normal\s+mode)(?=$|[\s,.;:!?，。；：！？"'“”‘’「」『』()（）]))/gi;
 
   // Remove any leftover nodes from a prior hot-reload before mounting fresh state
   for (const staleId of [CONTAINER_ID, QNAV_ID, TOAST_ID]) {
@@ -38,6 +40,7 @@
 
   let lastRenderSig = '';
   let lastRequestedCid = '';
+  let lastRequestedTurnCount = -1;
   const modeReqStartedAt = new Map();
   let observedBtn = null;
   let btnRo = null;
@@ -155,6 +158,55 @@
     const head = cleanSingleLine(fullPrompt, 320) || '（图片 / 附件）';
     const reply = cleanSingleLine(replyPreview, 96);
     return reply ? head + '\n↳ ' + reply : head;
+  }
+
+  function applyLocalChatModeCommands(baseModes, userTexts) {
+    const pBase = baseModes && baseModes.ponytail ? Object.assign({}, baseModes.ponytail) : null;
+    const aBase = baseModes && baseModes.adhd ? Object.assign({}, baseModes.adhd) : null;
+    if (!Array.isArray(userTexts) || userTexts.length === 0) {
+      return baseModes || null;
+    }
+    let ponytail = pBase;
+    let adhd = aBase;
+    let touched = false;
+    const pDisabled = Boolean(pBase && pBase.source === 'plugin-disabled');
+    const aDisabled = Boolean(aBase && aBase.source === 'plugin-disabled');
+
+    for (let i = 0; i < userTexts.length; i++) {
+      const raw = String(userTexts[i] || '');
+      if (!raw) continue;
+      const cleaned = raw.replace(/```[\s\S]*?```/g, ' ').replace(/`[^`\n]+`/g, ' ');
+      RE_MODE_CMD.lastIndex = 0;
+      let m;
+      while ((m = RE_MODE_CMD.exec(cleaned)) !== null) {
+        touched = true;
+        if (m[1]) {
+          const arg = (m[2] || '').toLowerCase();
+          if (arg === 'off') {
+            ponytail = { active: false, level: '', source: 'chat-off' };
+          } else if (!pDisabled) {
+            ponytail = {
+              active: true,
+              level: arg || (ponytail && ponytail.level) || 'full',
+              source: 'chat-on'
+            };
+          }
+        } else if (m[3]) {
+          if (!aDisabled) {
+            adhd = { active: true, source: 'chat-on' };
+          }
+        } else if (m[4]) {
+          ponytail = { active: false, level: '', source: 'chat-off' };
+        } else if (m[5]) {
+          adhd = { active: false, source: 'chat-off' };
+        } else if (m[6]) {
+          ponytail = { active: false, level: '', source: 'chat-off' };
+          adhd = { active: false, source: 'chat-off' };
+        }
+      }
+    }
+    if (!touched) return baseModes || null;
+    return { ponytail, adhd };
   }
 
   function isModalOpen() {
@@ -325,10 +377,47 @@
     return '';
   }
 
-  function requestModesIfNeeded(cid, force = false) {
-    if (!cid || (!force && cid === lastRequestedCid)) return;
+  function getConversationPromptTexts(cid) {
+    const pane = getActiveConversationPane();
+    if (!pane) return { texts: [], turnCount: 0 };
+    const navCtx = findNativeNavigatorContext(pane);
+    if (navCtx && Array.isArray(navCtx.turns) && navCtx.turns.length > 0 && (!cid || !navCtx.conversationId || navCtx.conversationId === cid)) {
+      ensureTurnSummariesLoaded(navCtx);
+      const texts = [];
+      const domItems = collectUserMessages(pane);
+      for (let i = 0; i < navCtx.turns.length; i++) {
+        const stepIdx = Number(navCtx.turns[i] && navCtx.turns[i].startStepIndex);
+        const info = turnSummaryCache.get((navCtx.conversationId || cid) + ':' + stepIdx);
+        if (info && info.fullPrompt) {
+          texts.push(info.fullPrompt);
+        } else if (domItems.length > 0) {
+          const tailIdx = domItems.length - (navCtx.turns.length - i);
+          if (tailIdx >= 0 && tailIdx < domItems.length && domItems[tailIdx].fullPrompt) {
+            texts.push(domItems[tailIdx].fullPrompt);
+          }
+        }
+      }
+      return { texts, turnCount: navCtx.turns.length };
+    }
+    const domItems = collectUserMessages(pane);
+    return {
+      texts: domItems.map((it) => it.fullPrompt || ''),
+      turnCount: domItems.length
+    };
+  }
+
+  function resolveEffectiveModes(cid) {
+    const base = cid ? modesByCid[cid] || null : null;
+    const { texts, turnCount } = getConversationPromptTexts(cid);
+    return { modes: applyLocalChatModeCommands(base, texts), turnCount };
+  }
+
+  function requestModesIfNeeded(cid, force = false, turnCount = -1) {
+    const turnChanged = turnCount > 0 && cid === lastRequestedCid && turnCount !== lastRequestedTurnCount;
+    if (!cid || (!force && !turnChanged && cid === lastRequestedCid)) return;
     if (typeof window.__agRequestSessionModes === 'function') {
       lastRequestedCid = cid;
+      if (turnCount >= 0) lastRequestedTurnCount = turnCount;
       if (!modeReqStartedAt.has(cid)) modeReqStartedAt.set(cid, Date.now());
       try {
         window.__agRequestSessionModes(cid);
@@ -357,7 +446,7 @@
 
   function handleModePillActivate(modeKey) {
     const cid = getActiveMainCid();
-    const modes = cid ? modesByCid[cid] : null;
+    const { modes } = resolveEffectiveModes(cid);
     const info = modes && modes[modeKey] ? modes[modeKey] : null;
     if (info && info.source === 'plugin-disabled') {
       showToast((modeKey === 'ponytail' ? 'Ponytail' : 'ADHD') + ' 插件已禁用，请先在插件管理中启用', 'warn');
@@ -465,8 +554,8 @@
       return;
     }
 
-    requestModesIfNeeded(cid, false);
-    const modes = modesByCid[cid] || null;
+    const { modes, turnCount } = resolveEffectiveModes(cid);
+    requestModesIfNeeded(cid, false, turnCount);
     const p = modes && modes.ponytail ? modes.ponytail : null;
     const a = modes && modes.adhd ? modes.adhd : null;
     const bridgeMissing = typeof window.__agRequestSessionModes !== 'function';

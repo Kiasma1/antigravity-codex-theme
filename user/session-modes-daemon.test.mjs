@@ -58,6 +58,14 @@ test('session-modes-daemon: parseSessionModesState tracks level switches and sto
   });
   assert.equal(state2.ponytail.active, false);
   assert.equal(state2.adhd.active, false);
+
+  const state3 = parseSessionModesState({
+    userRulesBlock: '',
+    userMessages: [{ text: '/ponytail ultra' }, { text: '讨论一下 `stop ponytail` 和 `normal mode` 的文档' }],
+    globalFlags: enabledFlags
+  });
+  assert.deepEqual(state3.ponytail, { active: true, level: 'ultra', source: 'chat-on' });
+  assert.equal(state3.adhd.active, true);
 });
 
 test('session-modes-daemon: readConversationSessionModes returns null on transient SQLITE_BUSY error (no cache poisoning)', () => {
