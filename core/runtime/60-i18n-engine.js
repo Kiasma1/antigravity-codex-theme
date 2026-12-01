@@ -945,6 +945,55 @@
       return typeof next === 'string' ? next : rawLabel;
     }
 
+    function translateMenuEntriesInPlace(entries) {
+      if (!Array.isArray(entries)) return;
+      for (let i = 0; i < entries.length; i++) {
+        const entry = entries[i];
+        if (!entry || typeof entry !== 'object') continue;
+        if (isNativeContextMenuEntry(entry) && typeof entry.label === 'string' && entry.label) {
+          entry.label = translateNativeMenuItemLabel(entry.label, entry.id);
+        }
+        if (Array.isArray(entry.submenu)) {
+          translateMenuEntriesInPlace(entry.submenu);
+        }
+      }
+    }
+
+    let wrappedContextMenu = false;
+    try {
+      const nativeBridge = window.electronNative;
+      const desc = nativeBridge && Object.getOwnPropertyDescriptor(nativeBridge, 'showContextMenu');
+      const canWrapDirect = Boolean(
+        nativeBridge &&
+          typeof nativeBridge.showContextMenu === 'function' &&
+          (!desc || desc.writable || desc.configurable) &&
+          !Object.isFrozen(nativeBridge)
+      );
+      if (canWrapDirect) {
+        const origShowMenu = nativeBridge.showContextMenu.__agOrigShowMenu || nativeBridge.showContextMenu;
+        const wrappedShowMenu = function showContextMenu(items) {
+          try {
+            if (Array.isArray(items)) translateMenuEntriesInPlace(items);
+          } catch (e) {}
+          return origShowMenu.apply(this, arguments);
+        };
+        wrappedShowMenu.__agOrigShowMenu = origShowMenu;
+        nativeBridge.showContextMenu = wrappedShowMenu;
+        wrappedContextMenu = true;
+        if (Array.isArray(window.__ag_cleanup_fns)) {
+          window.__ag_cleanup_fns.push(() => {
+            try {
+              if (window.electronNative && window.electronNative.showContextMenu === wrappedShowMenu) {
+                window.electronNative.showContextMenu = origShowMenu;
+              }
+            } catch (e) {}
+          });
+        }
+      }
+    } catch (e) {
+      wrappedContextMenu = false;
+    }
+
     const patchedArrayMap = function map(callback) {
       const res =
         arguments.length > 1 ? origArrayMap.call(this, callback, arguments[1]) : origArrayMap.call(this, callback);
@@ -963,18 +1012,13 @@
         return res;
       }
       try {
-        for (let i = 0; i < len; i++) {
-          const entry = res[i];
-          if (entry && isNativeContextMenuEntry(entry) && typeof entry.label === 'string' && entry.label) {
-            entry.label = translateNativeMenuItemLabel(entry.label, entry.id);
-          }
-        }
+        translateMenuEntriesInPlace(res);
       } catch (e) {}
       return res;
     };
     patchedArrayMap.__agPatchedArrayMap = true;
 
-    if (origArrayMap) {
+    if (!wrappedContextMenu && origArrayMap) {
       Object.defineProperty(Array.prototype, 'map', {
         value: patchedArrayMap,
         writable: true,

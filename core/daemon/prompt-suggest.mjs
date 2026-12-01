@@ -10,15 +10,35 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFile, spawn, spawnSync } from 'node:child_process';
 import { promisify } from 'node:util';
+import { VALID_PROMPT_MODEL_RE } from '../shared.mjs';
 
 const execFileAsync = promisify(execFile);
 
 const MAX_TURNS_PER_WORKER = 40;
+const INIT_TIMEOUT_MS = 15000;
 const WARMUP_TIMEOUT_MS = 75000;
 const TURN_TIMEOUT_MS = 30000;
 const MODELS_CACHE_TTL_MS = 5 * 60 * 1000;
 const MODELS_FETCH_TIMEOUT_MS = 12000;
 const CACHE_LIMIT = 100;
+const MAX_STDOUT_BUF_BYTES = 2 * 1024 * 1024;
+const CRASH_BACKOFF_MS = [800, 2000, 5000, 15000, 60000];
+
+function quoteWinCmdArg(s) {
+  return `"${String(s || '').replace(/"/g, '""')}"`;
+}
+
+function resolveWinBatchCommand(bin, args, isWin) {
+  if (!isWin || !/\.(cmd|bat)$/i.test(bin)) {
+    return { command: bin, args, extraOpts: {} };
+  }
+  const cmdLine = `"${quoteWinCmdArg(bin)} ${args.map(quoteWinCmdArg).join(' ')}"`;
+  return {
+    command: process.env.ComSpec || 'cmd.exe',
+    args: ['/d', '/s', '/c', cmdLine],
+    extraOpts: { windowsVerbatimArguments: true }
+  };
+}
 
 const EFFORT_RANK = Object.freeze({
   minimal: 1,
@@ -128,7 +148,7 @@ export const DEFAULT_MODEL_FAMILIES = Object.freeze([
 ]);
 
 export function deriveEffortFromModelId(modelId) {
-  const m = String(modelId || '').trim().toLowerCase().match(/-(low|medium|high|xhigh|max)$/);
+  const m = String(modelId || '').trim().toLowerCase().match(/-(minimal|low|medium|high|xhigh|max)$/);
   return m ? m[1] : 'low';
 }
 
@@ -302,6 +322,7 @@ export function resolveAgyCliBinary({ platform = process.platform, env = process
     env.AGY_BIN,
     ...(isWin
       ? [
+          path.join(env.LOCALAPPDATA || '', 'agy', 'bin', 'agy.exe'),
           path.join(homedir, '.local', 'bin', 'agy.exe'),
           path.join(homedir, '.local', 'bin', 'agy.cmd'),
           path.join(env.LOCALAPPDATA || '', 'Programs', 'Antigravity', 'bin', 'agy.exe')
@@ -349,6 +370,7 @@ export function createPromptSuggestionEngine({
   execFileImpl = execFileAsync,
   stopKillTimeoutMs = STOP_KILL_TIMEOUT_MS,
   restartGraceMs = RESTART_GRACE_MS,
+  initTimeoutMs = INIT_TIMEOUT_MS,
   turnTimeoutMs = TURN_TIMEOUT_MS,
   maxTurnsPerWorker = MAX_TURNS_PER_WORKER,
   maxQueueSize = MAX_QUEUE_SIZE
@@ -364,6 +386,9 @@ export function createPromptSuggestionEngine({
   let starting = false;
   let pendingStart = false;
   let restartTimer = null;
+  let initTimer = null;
+  let consecutiveFailures = 0;
+  let nextStartAllowedAtMs = 0;
   let modelsCache = null;
   let modelsCacheAt = 0;
   let modelsInFlight = null;
@@ -387,7 +412,7 @@ export function createPromptSuggestionEngine({
   function getTargetModel() {
     const cfg = typeof getConfig === 'function' ? getConfig() : null;
     const m = cfg && typeof cfg.promptSuggestionModel === 'string' ? cfg.promptSuggestionModel.trim() : '';
-    return m && !m.startsWith('-') && /^[a-zA-Z0-9._:/-]+$/.test(m) ? m : 'gemini-3.8-flash-low';
+    return m && !m.startsWith('-') && VALID_PROMPT_MODEL_RE.test(m) ? m : 'gemini-3.8-flash-low';
   }
 
   function destroyChildStreams(child) {
@@ -497,6 +522,14 @@ export function createPromptSuggestionEngine({
     const old = proc;
     proc = null;
     ready = false;
+    if (initTimer) {
+      clearTimeout(initTimer);
+      initTimer = null;
+    }
+    if (!wantRestart) {
+      consecutiveFailures = 0;
+      nextStartAllowedAtMs = 0;
+    }
     warmed = false;
     turns = 0;
     if (pending) {
@@ -621,12 +654,14 @@ export function createPromptSuggestionEngine({
     }
   }
 
-  function ensureStarted() {
+  function ensureStarted({ ignoreBackoff = false } = {}) {
     if (!isEnabled()) return false;
     const model = getTargetModel();
     if (proc && !proc.killed && proc.exitCode === null) {
       if (activeModel === model) return true;
       // Model changed: retire old worker and wait for exit before spawning the replacement
+      consecutiveFailures = 0;
+      nextStartAllowedAtMs = 0;
       stop({ wantRestart: true });
       return true;
     }
@@ -635,6 +670,9 @@ export function createPromptSuggestionEngine({
       return true;
     }
     if (starting) return true;
+    if (!ignoreBackoff && nextStartAllowedAtMs > 0 && Date.now() < nextStartAllowedAtMs) {
+      return false;
+    }
     const bin = getAgyBin();
     if (!bin) {
       flushQueueUncompleted();
@@ -654,31 +692,34 @@ export function createPromptSuggestionEngine({
       const extraPath = isWin
         ? ''
         : `${path.join(os.homedir(), '.local', 'bin')}:/opt/homebrew/bin:/usr/local/bin:`;
-      const useShell = isWin && /\.(cmd|bat)$/i.test(bin);
       const effortFlag = deriveEffortFromModelId(model);
+      const rawArgs = [
+        '--model',
+        model,
+        '--effort',
+        effortFlag,
+        '--disable-slash-commands',
+        '--input-format',
+        'stream-json',
+        '--output-format',
+        'stream-json'
+      ];
+      const launch = resolveWinBatchCommand(bin, rawArgs, isWin);
       child = spawnImpl(
-        bin,
-        [
-          '--model',
-          model,
-          '--effort',
-          effortFlag,
-          '--disable-slash-commands',
-          '--input-format',
-          'stream-json',
-          '--output-format',
-          'stream-json'
-        ],
-        {
-          cwd: os.tmpdir(),
-          stdio: ['pipe', 'pipe', 'pipe'],
-          shell: useShell,
-          windowsHide: true,
-          env: {
-            ...process.env,
-            PATH: extraPath ? `${extraPath}${process.env.PATH || ''}` : process.env.PATH
-          }
-        }
+        launch.command,
+        launch.args,
+        Object.assign(
+          {
+            cwd: os.tmpdir(),
+            stdio: ['pipe', 'pipe', 'pipe'],
+            windowsHide: true,
+            env: {
+              ...process.env,
+              PATH: extraPath ? `${extraPath}${process.env.PATH || ''}` : process.env.PATH
+            }
+          },
+          launch.extraOpts
+        )
       );
     } catch {
       starting = false;
@@ -689,13 +730,34 @@ export function createPromptSuggestionEngine({
     proc = child;
     starting = false;
     let childBuf = '';
+    if (child.stdin && typeof child.stdin.on === 'function') {
+      child.stdin.on('error', () => {
+        if (proc === child) stop();
+      });
+    }
     if (child.stderr && typeof child.stderr.resume === 'function') {
       child.stderr.resume();
     }
+    if (initTimer) clearTimeout(initTimer);
+    initTimer = setTimeout(() => {
+      initTimer = null;
+      if (proc === child && !ready) {
+        consecutiveFailures += 1;
+        const backoff = CRASH_BACKOFF_MS[Math.min(consecutiveFailures - 1, CRASH_BACKOFF_MS.length - 1)];
+        nextStartAllowedAtMs = Date.now() + backoff;
+        stop();
+      }
+    }, initTimeoutMs);
+    if (typeof initTimer.unref === 'function') initTimer.unref();
 
     child.stdout.on('data', (chunk) => {
       if (proc !== child) return;
       childBuf += chunk.toString('utf8');
+      if (childBuf.length > MAX_STDOUT_BUF_BYTES) {
+        childBuf = '';
+        restart();
+        return;
+      }
       const lines = childBuf.split('\n');
       childBuf = lines.pop() || '';
       for (const line of lines) {
@@ -708,6 +770,10 @@ export function createPromptSuggestionEngine({
           continue;
         }
         if (evt.event === 'init') {
+          if (initTimer) {
+            clearTimeout(initTimer);
+            initTimer = null;
+          }
           ready = true;
           sendWarmup();
         } else if (evt.event === 'step_update') {
@@ -736,6 +802,8 @@ export function createPromptSuggestionEngine({
           }
           if (!warmed) {
             warmed = true;
+            consecutiveFailures = 0;
+            nextStartAllowedAtMs = 0;
           } else {
             turns += 1;
           }
@@ -750,11 +818,19 @@ export function createPromptSuggestionEngine({
 
     child.on('error', () => {
       if (proc !== child) return;
+      consecutiveFailures += 1;
+      const backoff = CRASH_BACKOFF_MS[Math.min(consecutiveFailures - 1, CRASH_BACKOFF_MS.length - 1)];
+      nextStartAllowedAtMs = Date.now() + backoff;
       stop();
     });
     child.on('exit', () => {
       destroyChildStreams(child);
       if (proc !== child) return;
+      if (initTimer) {
+        clearTimeout(initTimer);
+        initTimer = null;
+      }
+      const wasWarmed = warmed;
       ready = false;
       warmed = false;
       proc = null;
@@ -767,8 +843,16 @@ export function createPromptSuggestionEngine({
           cur.resolve({ completed: false, text: '' });
         }
       }
+      if (!wasWarmed) {
+        consecutiveFailures += 1;
+        const backoff = CRASH_BACKOFF_MS[Math.min(consecutiveFailures - 1, CRASH_BACKOFF_MS.length - 1)];
+        nextStartAllowedAtMs = Date.now() + backoff;
+      }
       if (queue.length > 0 && isEnabled()) {
-        scheduleStart(800);
+        const delay = !wasWarmed
+          ? CRASH_BACKOFF_MS[Math.min(Math.max(0, consecutiveFailures - 1), CRASH_BACKOFF_MS.length - 1)]
+          : 800;
+        scheduleStart(delay);
       } else if (queue.length > 0) {
         flushQueueUncompleted();
       }
@@ -879,18 +963,24 @@ export function createPromptSuggestionEngine({
         const extraPath = isWin
           ? ''
           : `${path.join(os.homedir(), '.local', 'bin')}:/opt/homebrew/bin:/usr/local/bin:`;
-        const useShell = isWin && /\.(cmd|bat)$/i.test(bin);
-        const { stdout } = await execFileImpl(bin, ['models'], {
-          cwd: os.tmpdir(),
-          timeout: MODELS_FETCH_TIMEOUT_MS,
-          maxBuffer: 512 * 1024,
-          shell: useShell,
-          windowsHide: true,
-          env: {
-            ...process.env,
-            PATH: extraPath ? `${extraPath}${process.env.PATH || ''}` : process.env.PATH
-          }
-        });
+        const launch = resolveWinBatchCommand(bin, ['models'], isWin);
+        const { stdout } = await execFileImpl(
+          launch.command,
+          launch.args,
+          Object.assign(
+            {
+              cwd: os.tmpdir(),
+              timeout: MODELS_FETCH_TIMEOUT_MS,
+              maxBuffer: 512 * 1024,
+              windowsHide: true,
+              env: {
+                ...process.env,
+                PATH: extraPath ? `${extraPath}${process.env.PATH || ''}` : process.env.PATH
+              }
+            },
+            launch.extraOpts
+          )
+        );
         const parsed = parseAgyModelsOutput(stdout);
         if (parsed.length > 0) {
           modelsCache = parsed;

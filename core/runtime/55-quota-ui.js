@@ -426,8 +426,6 @@
     try {
       const el = document.getElementById('ag-quota');
       if (el) el.remove();
-      const pop = document.getElementById('ag-quota-popover');
-      if (pop) pop.remove();
       document.getElementById('ag-quota-analytics-wrap')?.remove();
       const tts = document.querySelectorAll ? document.querySelectorAll('.ag-quota-tt') : [];
       for (let i = 0; i < tts.length; i++) {
@@ -455,8 +453,6 @@
       try {
         const staleSide = document.getElementById('ag-quota');
         if (staleSide) staleSide.remove();
-        const stalePop = document.getElementById('ag-quota-popover');
-        if (stalePop) stalePop.remove();
       } catch {}
     }
     if (!PANEL_ON) {
@@ -507,13 +503,17 @@
       let tickTimer = null;
       let obsTimer = null;
       let clickCheckTimer = null;
+      let lastRenderedHtml = '';
 
       function escHtml(s) {
-        return String(s || '')
+        if (typeof escapeHtmlShared === 'function') return escapeHtmlShared(s);
+        if (s === null || s === undefined) return '';
+        return String(s)
           .replace(/&/g, '&amp;')
           .replace(/</g, '&lt;')
           .replace(/>/g, '&gt;')
-          .replace(/"/g, '&quot;');
+          .replace(/"/g, '&quot;')
+          .replace(/'/g, '&#39;');
       }
 
       function isZhUi() {
@@ -579,22 +579,57 @@
           if (!overviewOnly) tapCloudCodeService(cachedService);
           return cachedService;
         }
-        try {
-          const els = document.querySelectorAll('body *');
-          const limit = Math.min(els.length, 300);
-          for (let n = 0; n < limit; n++) {
-            const el = els[n];
-            if (!el) continue;
+        const inspectEl = (el) => {
+          if (!el) return null;
+          let f = typeof getReactFiber === 'function' ? getReactFiber(el) : null;
+          if (!f) {
             const fk = Object.keys(el).find(
               (k) => k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$')
             );
-            if (!fk) continue;
-            let f = el[fk];
-            for (let i = 0; f && i < 120; i++, f = f.return) {
-              const v = f.memoizedProps && f.memoizedProps.value;
-              const c = v && v.core;
-              const svc = c && c.cloudCodeService;
-              if (svc && typeof svc.retrieveUserQuotaSummary === 'function') {
+            f = fk ? el[fk] : null;
+          }
+          for (let i = 0; f && i < 120; i++, f = f.return) {
+            const v = f.memoizedProps && f.memoizedProps.value;
+            const c = v && v.core;
+            const svc = c && c.cloudCodeService;
+            if (svc && typeof svc.retrieveUserQuotaSummary === 'function') {
+              return svc;
+            }
+          }
+          return null;
+        };
+        try {
+          const anchors = [
+            document.querySelector('[data-testid="settings-button"]'),
+            document.getElementById('root'),
+            document.body && document.body.firstElementChild
+          ];
+          for (let i = 0; i < anchors.length; i++) {
+            const svc = inspectEl(anchors[i]);
+            if (svc) {
+              cachedService = svc;
+              if (!overviewOnly) tapCloudCodeService(svc);
+              return svc;
+            }
+          }
+          if (typeof document.createTreeWalker === 'function' && document.body) {
+            const walker = document.createTreeWalker(document.body, 1);
+            let scanned = 0;
+            while (scanned < 300 && walker.nextNode()) {
+              scanned += 1;
+              const svc = inspectEl(walker.currentNode);
+              if (svc) {
+                cachedService = svc;
+                if (!overviewOnly) tapCloudCodeService(svc);
+                return svc;
+              }
+            }
+          } else {
+            const els = document.querySelectorAll('body *');
+            const limit = Math.min(els.length, 300);
+            for (let n = 0; n < limit; n++) {
+              const svc = inspectEl(els[n]);
+              if (svc) {
                 cachedService = svc;
                 if (!overviewOnly) tapCloudCodeService(svc);
                 return svc;
@@ -1148,15 +1183,18 @@
 
       window.__ag_quota_decorate_tt = decorateTelemetryTooltip;
 
-      function refreshTelemetryFooter() {
+      function refreshTelemetryFooter(force = false) {
         if (!PANEL_ON) return;
         const tt = document.getElementById('ag-live-metrics-tooltip');
-        if (tt) decorateTelemetryTooltip(tt);
+        if (!tt) return;
+        if (!force && tt.getAttribute('data-visible') !== '1') return;
+        decorateTelemetryTooltip(tt);
       }
 
       function renderQuota() {
         if (disposed) return;
         if (!lastGroups || lastGroups.length === 0) {
+          lastRenderedHtml = '';
           cleanupQuotaDom();
           return;
         }
@@ -1166,26 +1204,29 @@
         lastModelLabel = modelLabel;
         const activeIdx = Math.max(0, matchActiveQuotaGroupIndex(lastGroups, modelLabel));
         if (!lastGroups[activeIdx]) {
+          lastRenderedHtml = '';
           cleanupQuotaDom();
           return;
         }
-        refreshTelemetryFooter();
+        refreshTelemetryFooter(true);
 
         const el = ensureQuotaMount();
         if (!el) return;
         el.setAttribute('data-style', currentStyle);
         el.setAttribute('data-ostyle', otherStyle);
-        el.setAttribute(
-          'title',
-          MODULES.usageAnalytics
-            ? isZh
-              ? '点击打开用量与分析'
-              : 'Click to open Usage & Analytics'
-            : isZh
-            ? '点击立即刷新额度'
-            : 'Click to refresh quota'
-        );
-        el.innerHTML = buildMainQuotaHtml(lastGroups, activeIdx, currentStyle, otherStyle, modelLabel, isZh, nowMs);
+        const nextTitle = MODULES.usageAnalytics
+          ? isZh
+            ? '点击打开用量与分析'
+            : 'Click to open Usage & Analytics'
+          : isZh
+          ? '点击立即刷新额度'
+          : 'Click to refresh quota';
+        if (el.getAttribute('title') !== nextTitle) el.setAttribute('title', nextTitle);
+        const nextHtml = buildMainQuotaHtml(lastGroups, activeIdx, currentStyle, otherStyle, modelLabel, isZh, nowMs);
+        if (nextHtml !== lastRenderedHtml || el.innerHTML !== nextHtml) {
+          lastRenderedHtml = nextHtml;
+          el.innerHTML = nextHtml;
+        }
       }
 
       window.__ag_set_quota_style = (nextStyle) => {
@@ -1321,7 +1362,19 @@
 
       const observer =
         typeof MutationObserver !== 'undefined'
-          ? new MutationObserver(() => {
+          ? new MutationObserver((mutations) => {
+              if (Array.isArray(mutations) && mutations.length > 0) {
+                let external = false;
+                for (let i = 0; i < mutations.length; i++) {
+                  const t = mutations[i] && mutations[i].target;
+                  const el = t && t.nodeType === 1 ? t : t && t.parentElement;
+                  if (!el || !el.closest || !el.closest('#ag-quota, .ag-quota-tt')) {
+                    external = true;
+                    break;
+                  }
+                }
+                if (!external) return;
+              }
               scheduleObsCheck();
             })
           : null;

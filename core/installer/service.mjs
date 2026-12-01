@@ -6,6 +6,9 @@ import path from 'node:path';
 import os from 'node:os';
 import { execSync, spawn, spawnSync } from 'node:child_process';
 import {
+  DAEMON_EXTRA_PATTERNS,
+  DAEMON_PID_PREFIXES,
+  escapeXml,
   findRunningDaemonPids,
   getDaemonPidCandidateDirs,
   inspectDaemonPidStatus,
@@ -27,21 +30,18 @@ export const SERVICE_IDS = Object.freeze({
   winVbsName: 'AntigravityCodexThemeDaemon.vbs'
 });
 
-const LEGACY_PID_PREFIXES = ['ag-theme-daemon-', 'ag-codex-daemon-'];
+const LEGACY_PID_PREFIXES = DAEMON_PID_PREFIXES;
 const LEGACY_MAC_LABELS = ['com.antigravity.customfont', 'com.antigravity.theme'];
-const LEGACY_EXTRA_PATTERNS = ['theme-patch', 'antigravity-font-daemon.mjs', 'antigravity-codex-daemon.mjs'];
+const LEGACY_EXTRA_PATTERNS = DAEMON_EXTRA_PATTERNS;
 
 function bootoutMacLabel(uid, label) {
   try {
-    execSync(`launchctl bootout gui/${uid}/${label} 2>/dev/null || true`);
+    spawnSync('launchctl', ['bootout', `gui/${uid}/${label}`], { stdio: 'ignore', timeout: 4000 });
   } catch {}
   for (let i = 0; i < 12; i += 1) {
-    try {
-      execSync(`launchctl print gui/${uid}/${label} >/dev/null 2>&1`);
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 150);
-    } catch {
-      break;
-    }
+    const r = spawnSync('launchctl', ['print', `gui/${uid}/${label}`], { stdio: 'ignore', timeout: 3000 });
+    if (r.error || r.status !== 0) break;
+    sleepSync(150);
   }
 }
 
@@ -262,12 +262,12 @@ export function registerSystemService(
 <plist version="1.0">
 <dict>
     <key>Label</key>
-    <string>${label}</string>
+    <string>${escapeXml(label)}</string>
     <key>ProgramArguments</key>
     <array>
-        <string>${nodeExecPath}</string>
+        <string>${escapeXml(nodeExecPath)}</string>
         <string>--disable-warning=ExperimentalWarning</string>
-        <string>${wrapperDaemon}</string>
+        <string>${escapeXml(wrapperDaemon)}</string>
     </array>
     <key>EnvironmentVariables</key>
     <dict>
@@ -326,19 +326,23 @@ export function registerSystemService(
       bootoutMacLabel(uid, label);
       let bootstrapped = false;
       for (let attempt = 0; attempt < 6; attempt += 1) {
-        try {
-          execSync(`launchctl bootstrap gui/${uid} "${activePlist}" 2>/dev/null || launchctl load -w "${activePlist}" 2>/dev/null`);
+        const bs = spawnSync('launchctl', ['bootstrap', `gui/${uid}`, activePlist], { stdio: 'ignore', timeout: 5000 });
+        if (!bs.error && bs.status === 0) {
           bootstrapped = true;
           break;
-        } catch {
-          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 250);
         }
+        const ld = spawnSync('launchctl', ['load', '-w', activePlist], { stdio: 'ignore', timeout: 5000 });
+        if (!ld.error && ld.status === 0) {
+          bootstrapped = true;
+          break;
+        }
+        sleepSync(250);
       }
       if (!bootstrapped) {
         console.warn(`[WARN] LaunchAgent bootstrap failed for ${label}; trying load -w fallback`);
-        execSync(`launchctl load -w "${activePlist}" || true`);
+        spawnSync('launchctl', ['load', '-w', activePlist], { stdio: 'ignore', timeout: 5000 });
       }
-      execSync(`launchctl kickstart -k gui/${uid}/${label} 2>/dev/null || true`);
+      spawnSync('launchctl', ['kickstart', '-k', `gui/${uid}/${label}`], { stdio: 'ignore', timeout: 5000 });
     } catch {}
     return { platform: 'darwin', serviceFile: activePlist, label, nodeExecPath, runningNow: true };
   }
@@ -393,11 +397,28 @@ WantedBy=default.target
           runningNow: Boolean(spawnedPid)
         };
       }
-      execSync(
-        `systemctl --user daemon-reload && systemctl --user enable --now ${SERVICE_IDS.linuxUnit} && systemctl --user restart ${SERVICE_IDS.linuxUnit} 2>/dev/null || true`
-      );
+      const reloadRes = spawnSync('systemctl', ['--user', 'daemon-reload'], { stdio: 'ignore', timeout: 5000 });
+      const enableRes = !reloadRes.error && reloadRes.status === 0
+        ? spawnSync('systemctl', ['--user', 'enable', '--now', SERVICE_IDS.linuxUnit], { stdio: 'ignore', timeout: 5000 })
+        : { status: 1 };
+      const restartRes = !enableRes.error && enableRes.status === 0
+        ? spawnSync('systemctl', ['--user', 'restart', SERVICE_IDS.linuxUnit], { stdio: 'ignore', timeout: 5000 })
+        : { status: 1 };
+      if (!restartRes.error && restartRes.status === 0) {
+        return { platform: 'linux', serviceFile, nodeExecPath, runningNow: true };
+      }
     } catch {}
-    return { platform: 'linux', serviceFile, nodeExecPath, runningNow: true };
+    // Fallback for non-systemd Linux / WSL where systemctl user bus is unavailable
+    let spawnedPid = null;
+    try {
+      const child = spawn(nodeExecPath, ['--disable-warning=ExperimentalWarning', wrapperDaemon], {
+        detached: true,
+        stdio: 'ignore'
+      });
+      child.unref();
+      spawnedPid = child.pid || null;
+    } catch {}
+    return { platform: 'linux', serviceFile, nodeExecPath, spawnedPid, runningNow: Boolean(spawnedPid) };
   }
 
   if (process.platform === 'win32') {
@@ -414,7 +435,9 @@ WantedBy=default.target
     const vbsContent = `\uFEFFSet WshShell = CreateObject("WScript.Shell")\r\nWshShell.Run "${cmd}", 0, False\r\n`;
     try {
       fs.writeFileSync(localVbsFile, vbsContent, 'utf16le');
-    } catch {}
+    } catch (err) {
+      console.warn(`[WARN] Failed to write ${localVbsFile}:`, err?.message || err);
+    }
 
     let autostartMethod = 'none';
     let scheduledTaskStarted = false;
@@ -536,22 +559,27 @@ export function restartSystemService(targetDir, realDaemon, wrapperDaemon) {
     try {
       if (fs.existsSync(activePlist)) {
         for (let attempt = 0; attempt < 6; attempt += 1) {
-          try {
-            execSync(
-              `launchctl bootstrap gui/${uid} "${activePlist}" 2>/dev/null || launchctl load -w "${activePlist}" 2>/dev/null`
-            );
-            break;
-          } catch {
-            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 250);
-          }
+          const bs = spawnSync('launchctl', ['bootstrap', `gui/${uid}`, activePlist], { stdio: 'ignore', timeout: 5000 });
+          if (!bs.error && bs.status === 0) break;
+          const ld = spawnSync('launchctl', ['load', '-w', activePlist], { stdio: 'ignore', timeout: 5000 });
+          if (!ld.error && ld.status === 0) break;
+          sleepSync(250);
         }
       }
-      execSync(`launchctl kickstart -k gui/${uid}/${SERVICE_IDS.macLabel} 2>/dev/null || true`);
+      spawnSync('launchctl', ['kickstart', '-k', `gui/${uid}/${SERVICE_IDS.macLabel}`], { stdio: 'ignore', timeout: 5000 });
     } catch {}
   } else if (process.platform === 'linux') {
-    try {
-      execSync(`systemctl --user restart ${SERVICE_IDS.linuxUnit} 2>/dev/null || true`);
-    } catch {}
+    const r = spawnSync('systemctl', ['--user', 'restart', SERVICE_IDS.linuxUnit], { stdio: 'ignore', timeout: 5000 });
+    if (r.error || r.status !== 0) {
+      try {
+        const child = spawn(
+          resolveStableNodeExecPath(),
+          ['--disable-warning=ExperimentalWarning', fs.existsSync(wrapperDaemon) ? wrapperDaemon : realDaemon],
+          { detached: true, stdio: 'ignore' }
+        );
+        child.unref();
+      } catch {}
+    }
   } else if (process.platform === 'win32') {
     let restartedViaTask = false;
     try {
@@ -561,7 +589,22 @@ export function restartSystemService(targetDir, realDaemon, wrapperDaemon) {
       });
       restartedViaTask = r.status === 0;
     } catch {}
-    if (!restartedViaTask) {
+    let confirmedRunning = false;
+    if (restartedViaTask) {
+      for (let i = 0; i < 8; i += 1) {
+        sleepSync(250);
+        const livePids = findRunningDaemonPids({
+          platform: 'win32',
+          excludePids: [process.pid],
+          extraPatterns: LEGACY_EXTRA_PATTERNS
+        });
+        if (livePids.length > 0) {
+          confirmedRunning = true;
+          break;
+        }
+      }
+    }
+    if (!confirmedRunning) {
       try {
         const child = spawn(
           process.execPath,

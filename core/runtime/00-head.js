@@ -42,7 +42,29 @@
 
   const DEFAULT_PRESET = boot.preset || 'codex-pure-white';
   const DEFAULT_EXCLUDE_I18N =
-    'code, pre, kbd, samp, textarea, input, style, script, noscript, [contenteditable="true"], [data-markdown-root], [data-testid="user-message-content"], .agy-user-bubble, .monaco-editor, .monaco-diff-editor, .xterm, [class*="onyx-key"], .prose, .markdown, [class*="chat-message"], [class*="group/file-title"], [data-testid="conversation-row-sidebar"] a[href^="/c/"], [data-testid="conversation-row-sidebar"] span.truncate, [data-testid="conversation-row-history"] a[href^="/c/"], [data-testid="conversation-row-history"] span.truncate, [data-testid="conversation-navigator-turn"], #ag-live-metrics-pill, .ag-live-metrics-pill, #ag-live-metrics-tooltip, #ag-turn-metrics-tooltip, .ag-turn-metrics, #ag-quota, .ag-quota, #ag-quota-popover, #ag-activity-toggle-btn, #ag-activity-view, #ag-activity-options-menu, #ag-activity-tooltip, .ag-prompt-ghost-overlay, .ag-prompt-ghost-text, .ag-prompt-ghost-kbd, #ag-analytics-nav-btn, #ag-analytics-pane, #ag-settings-nav-wrap, #ag-settings-pane, #ag-settings-model-menu, #ag-settings-effort-menu, #ag-settings-font-menu';
+    'code, pre, kbd, samp, textarea, input, style, script, noscript, [contenteditable="true"], [data-markdown-root], [data-testid="user-message-content"], .agy-user-bubble, .monaco-editor, .monaco-diff-editor, .xterm, [class*="onyx-key"], .prose, .markdown, [class*="chat-message"], [class*="group/file-title"], [data-testid="conversation-row-sidebar"] a[href^="/c/"], [data-testid="conversation-row-sidebar"] span.truncate, [data-testid="conversation-row-history"] a[href^="/c/"], [data-testid="conversation-row-history"] span.truncate, [data-testid="conversation-navigator-turn"], #ag-live-metrics-pill, .ag-live-metrics-pill, #ag-live-metrics-tooltip, #ag-turn-metrics-tooltip, .ag-turn-metrics, #ag-quota, .ag-quota, #ag-activity-toggle-btn, #ag-activity-view, #ag-activity-options-menu, #ag-activity-tooltip, .ag-prompt-ghost-overlay, .ag-prompt-ghost-text, .ag-prompt-ghost-kbd, #ag-analytics-nav-btn, #ag-analytics-pane, #ag-settings-nav-wrap, #ag-settings-pane, #ag-settings-model-menu, #ag-settings-effort-menu, #ag-settings-font-menu';
+
+  function getReactFiber(el) {
+    if (!el || typeof el !== 'object') return null;
+    const keys = Object.keys(el);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      if (k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$')) {
+        return el[k] || null;
+      }
+    }
+    return null;
+  }
+
+  function escapeHtmlShared(s) {
+    if (s === null || s === undefined) return '';
+    return String(s)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
 
   const SELECTORS = Object.assign(
     {
@@ -126,14 +148,6 @@
   }
 
   function applyThemeVars(varsObj) {
-    const prevKeys = Array.isArray(window.__ag_applied_theme_vars) ? window.__ag_applied_theme_vars : [];
-    for (let i = 0; i < prevKeys.length; i++) {
-      const k = prevKeys[i];
-      document.documentElement.style.removeProperty(k);
-      if (document.body) document.body.style.removeProperty(k);
-    }
-    window.__ag_applied_theme_vars = [];
-
     const keys = Object.keys(varsObj || {});
     const globalDecls = [];
     const lightDecls = [];
@@ -327,7 +341,6 @@
       'ag-live-metrics-tooltip',
       'ag-turn-metrics-tooltip',
       'ag-quota',
-      'ag-quota-popover',
       'ag-activity-toggle-btn',
       'ag-activity-view',
       'ag-activity-options-menu',
@@ -353,20 +366,9 @@
       try { window.__ag_i18n_observer.disconnect(); } catch (e) {}
       window.__ag_i18n_observer = null;
     }
-    if (window.__ag_metrics_ro) {
-      try { window.__ag_metrics_ro.disconnect(); } catch (e) {}
-      window.__ag_metrics_ro = null;
-      window.__ag_metrics_ro_target = null;
-      window.__ag_metrics_ro_observed = null;
-      window.__ag_last_metrics_layout_sig = '';
-    }
     if (window.__ag_metrics_route_watcher) {
       try { clearInterval(window.__ag_metrics_route_watcher); } catch (e) {}
       window.__ag_metrics_route_watcher = null;
-    }
-    if (window.__ag_pending_wait_timer) {
-      try { clearInterval(window.__ag_pending_wait_timer); } catch (e) {}
-      window.__ag_pending_wait_timer = null;
     }
     if (window.__ag_live_probe_timer) {
       try { clearInterval(window.__ag_live_probe_timer); } catch (e) {}
@@ -379,6 +381,11 @@
     window.__ag_zoom_keydown_fn = null;
     window.__ag_settings_click_fn = null;
     window.__ag_on_route_change = null;
+    window.__ag_refresh_wait_ui = null;
+    window.__ag_render_metrics = null;
+    window.__ag_get_watched_cascade_ids = null;
+    window.__ag_sync_preset_fn = null;
+    window.__ag_set_host_theme_mode = null;
     window.__ag_activity_open = false;
     window.__ag_body_ready = false;
     applyThemeVars({});

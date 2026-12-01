@@ -56,11 +56,20 @@ export function buildManifest(baseDir) {
     };
   }
   const meta = readPackageMeta(baseDir);
+  const topFiles = {};
+  const installMjsPath = path.join(baseDir, 'install.mjs');
+  if (fs.existsSync(installMjsPath)) {
+    topFiles['install.mjs'] = {
+      sha256: sha256File(installMjsPath),
+      bytes: fs.statSync(installMjsPath).size
+    };
+  }
   const manifest = {
     name: meta.name,
     version: meta.version,
     minNodeVersion: '22.13.0',
     fullMetricsNodeVersion: '22.13.0',
+    topFiles,
     files: entries
   };
   const manifestPath = path.join(coreDir, 'manifest.json');
@@ -135,13 +144,63 @@ export function buildDistZip(baseDir) {
   ].filter((item) => fs.existsSync(path.join(baseDir, item)));
 
   if (process.platform === 'win32') {
+    const escapedItems = includeItems.map((i) => `'${i.replace(/'/g, "''")}'`).join(',');
+    const escapedZip = zipPath.replace(/'/g, "''");
     const psArgs = [
       '-NoProfile',
       '-Command',
-      `Compress-Archive -Path ${includeItems.map((i) => `'${i}'`).join(',')} -DestinationPath '${zipPath.replace(/'/g, "''")}' -Force`
+      `Compress-Archive -LiteralPath @(${escapedItems}) -DestinationPath '${escapedZip}' -Force`
     ];
     const r = spawnSync('powershell', psArgs, { cwd: baseDir, stdio: 'inherit', windowsHide: true });
     if (r.status !== 0) throw new Error('Compress-Archive failed');
+
+    // Verify every core/* entry inside the zip matches manifest SHA-256 and byte length
+    const verifyScript = [
+      'Add-Type -AssemblyName System.IO.Compression.FileSystem',
+      `$zip = [System.IO.Compression.ZipFile]::OpenRead('${escapedZip}')`,
+      '$out = @{}',
+      'try {',
+      '  $sha = [System.Security.Cryptography.SHA256]::Create()',
+      '  foreach ($e in $zip.Entries) {',
+      "    $n = $e.FullName -replace '\\\\', '/'",
+      "    if ($n.StartsWith('core/') -and -not $n.EndsWith('/')) {",
+      '      $s = $e.Open()',
+      '      try {',
+      '        $ms = New-Object System.IO.MemoryStream',
+      '        $s.CopyTo($ms)',
+      '        $bytes = $ms.ToArray()',
+      '        $hash = ([BitConverter]::ToString($sha.ComputeHash($bytes)) -replace "-", "").ToLowerInvariant()',
+      '        $out[$n.Substring(5)] = @{ sha256 = $hash; bytes = $bytes.Length }',
+      '      } finally { $s.Dispose() }',
+      '    }',
+      '  }',
+      '} finally { $zip.Dispose() }',
+      '$out | ConvertTo-Json -Compress -Depth 3'
+    ].join('\n');
+    const vr = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', verifyScript], {
+      cwd: baseDir,
+      encoding: 'utf8',
+      windowsHide: true,
+      maxBuffer: 20 * 1024 * 1024
+    });
+    if (vr.status !== 0 || !vr.stdout?.trim()) {
+      fs.unlinkSync(zipPath);
+      throw new Error(`Verification failed: unable to inspect ${zipName}`);
+    }
+    const zipEntries = JSON.parse(vr.stdout.replace(/^\uFEFF/, '').trim());
+    for (const [name, meta] of Object.entries(manifest.files)) {
+      const actual = zipEntries[name];
+      if (!actual) {
+        fs.unlinkSync(zipPath);
+        throw new Error(`Verification failed: missing core/${name} in ${zipName}`);
+      }
+      if (actual.sha256 !== meta.sha256 || actual.bytes !== meta.bytes) {
+        fs.unlinkSync(zipPath);
+        throw new Error(
+          `Verification failed for core/${name} in ${zipName}: expected ${meta.sha256} (${meta.bytes}B), got ${actual.sha256} (${actual.bytes}B)`
+        );
+      }
+    }
   } else {
     const r = spawnSync('zip', ['-r', '-q', zipPath, ...includeItems, '-x', '*.DS_Store'], {
       cwd: baseDir,

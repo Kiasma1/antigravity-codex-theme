@@ -18,7 +18,12 @@ import path from 'node:path';
 import os from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { findRunningDaemonPids, stripUtf8Bom } from './core/shared.mjs';
+import {
+  DAEMON_EXTRA_PATTERNS,
+  copyDirRecursive,
+  findRunningDaemonPids,
+  stripUtf8Bom
+} from './core/shared.mjs';
 import { sha256File, buildManifest, verifyCoreIntegrity, buildDistZip } from './core/installer/manifest.mjs';
 import { detectEnvironment, ensureArgvRemoteDebugging, inspectLiveWindow } from './core/installer/env.mjs';
 import {
@@ -61,20 +66,6 @@ function resolveDefaultTargetDir() {
   return __dirname;
 }
 
-function copyDirRecursive(src, dest) {
-  fs.mkdirSync(dest, { recursive: true });
-  for (const item of fs.readdirSync(src)) {
-    const s = path.join(src, item);
-    const d = path.join(dest, item);
-    const st = fs.statSync(s);
-    if (st.isDirectory()) {
-      copyDirRecursive(s, d);
-    } else {
-      fs.copyFileSync(s, d);
-    }
-  }
-}
-
 function resolveLauncherMode(env) {
   if (process.platform === 'darwin') {
     return env.launcherInstalled ? 'optional-launcher-app' : 'single-icon-m2-relay';
@@ -94,7 +85,7 @@ async function runDoctor() {
   const remediation = cdpMissingFlag ? `node ${JSON.stringify(path.join(targetDir, 'install.mjs'))} relaunch` : null;
   const daemonPids = findRunningDaemonPids({
     excludePids: [process.pid],
-    extraPatterns: ['theme-patch', 'antigravity-font-daemon.mjs', 'antigravity-codex-daemon.mjs']
+    extraPatterns: DAEMON_EXTRA_PATTERNS
   });
   const duplicateDaemons = daemonPids.length > 1;
 
@@ -301,6 +292,9 @@ async function runInstall() {
   }
   if (!fs.existsSync(path.join(targetCore, 'runtime', '50-telemetry-ui.js'))) {
     currentCfg.modules.metrics = false;
+  }
+  if (!fs.existsSync(path.join(targetCore, 'daemon', 'ssh-remote.mjs'))) {
+    currentCfg.modules.sshRemote = false;
   }
   if (!fs.existsSync(path.join(targetCore, 'runtime', '55-quota-ui.js'))) {
     currentCfg.modules.quota = false;
@@ -514,17 +508,25 @@ async function runUninstall() {
   } catch {}
 
   if (fs.existsSync(userConfigPath) && fs.existsSync(realDaemon)) {
+    let origRaw = null;
+    let wroteDisabled = false;
     try {
-      const origRaw = fs.readFileSync(userConfigPath, 'utf8');
+      origRaw = fs.readFileSync(userConfigPath, 'utf8');
       const cfg = JSON.parse(stripUtf8Bom(origRaw));
       cfg.enabled = false;
       fs.writeFileSync(userConfigPath, JSON.stringify(cfg, null, 2) + '\n', 'utf8');
+      wroteDisabled = true;
       spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', realDaemon, '--once'], {
         stdio: 'ignore',
         windowsHide: true
       });
-      fs.writeFileSync(userConfigPath, origRaw, 'utf8');
-    } catch {}
+    } catch {} finally {
+      if (wroteDisabled && origRaw !== null) {
+        try {
+          fs.writeFileSync(userConfigPath, origRaw, 'utf8');
+        } catch {}
+      }
+    }
   }
   console.log(
     `[Uninstall] Stopped daemon, removed autostart services & CDP launchers, and restored original English UI. User config in ${path.join(targetDir, 'user')} is preserved.`
@@ -553,9 +555,15 @@ async function runUpdate() {
   }
   const installScript = path.join(targetDir, 'install.mjs');
   if (fs.existsSync(installScript)) {
-    spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', installScript, 'install', '--target-dir', targetDir], {
-      stdio: 'inherit'
-    });
+    const reinstallRes = spawnSync(
+      process.execPath,
+      ['--disable-warning=ExperimentalWarning', installScript, 'install', '--target-dir', targetDir],
+      { stdio: 'inherit' }
+    );
+    if (reinstallRes.error || reinstallRes.status !== 0) {
+      console.error(JSON.stringify({ ...applyRes, ok: false, reinstallStatus: reinstallRes.status }, null, 2));
+      process.exit(1);
+    }
   }
   console.log(JSON.stringify(applyRes, null, 2));
 }

@@ -9,22 +9,40 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { ROOT_DIR } from './paths.mjs';
+import { copyDirRecursive } from '../shared.mjs';
 
 export const UPDATE_REPO = Object.freeze({
-  owner: 'nkjDSLcvanv',
+  owner: 'Kiasma1',
   name: 'antigravity-codex-theme',
   branch: 'main',
-  releaseApiUrl: 'https://api.github.com/repos/nkjDSLcvanv/antigravity-codex-theme/releases/latest',
-  repoUrl: 'https://github.com/nkjDSLcvanv/antigravity-codex-theme'
+  releaseApiUrl: 'https://api.github.com/repos/Kiasma1/antigravity-codex-theme/releases/latest',
+  repoUrl: 'https://github.com/Kiasma1/antigravity-codex-theme'
 });
 
 const SAFE_REL_PATH_RE = /^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,180}$/;
 const TOP_LEVEL_SYNC_FILES = ['package.json', 'install.mjs', 'SKILL.md', 'README.md', 'LICENSE'];
 
+export function sanitizeGitRef(ref, fallback = UPDATE_REPO.branch) {
+  const s = String(ref || '').trim();
+  if (
+    !s ||
+    s.length > 64 ||
+    !/^[a-zA-Z0-9._/-]+$/.test(s) ||
+    s.includes('..') ||
+    s.startsWith('/') ||
+    s.endsWith('/') ||
+    s.includes('//')
+  ) {
+    return fallback;
+  }
+  return s;
+}
+
 export function buildRawGitHubUrl(relPath, ref = UPDATE_REPO.branch) {
-  const cleanRef = String(ref || UPDATE_REPO.branch).trim();
+  const cleanRef = sanitizeGitRef(ref, UPDATE_REPO.branch);
+  const encodedRef = cleanRef.split('/').map(encodeURIComponent).join('/');
   const cleanPath = String(relPath || '').replace(/^\/+/, '');
-  return `https://raw.githubusercontent.com/${UPDATE_REPO.owner}/${UPDATE_REPO.name}/${encodeURIComponent(cleanRef)}/${cleanPath}`;
+  return `https://raw.githubusercontent.com/${UPDATE_REPO.owner}/${UPDATE_REPO.name}/${encodedRef}/${cleanPath}`;
 }
 
 export function isSafeManifestRelPath(relPath) {
@@ -72,6 +90,17 @@ export function readInstalledManifest(targetDir = ROOT_DIR) {
   return { version, manifest };
 }
 
+function isSparseLocalManifest(localFiles) {
+  if (!localFiles || typeof localFiles !== 'object') return false;
+  const localKeys = Object.keys(localFiles);
+  return (
+    localKeys.length > 0 &&
+    (!localFiles['styles/10-light-codex.css'] ||
+      !localFiles['i18n.json'] ||
+      !localFiles['runtime/50-telemetry-ui.js'])
+  );
+}
+
 export function diffManifestFiles(localManifest, remoteManifest) {
   const localFiles = (localManifest && localManifest.files && typeof localManifest.files === 'object')
     ? localManifest.files
@@ -81,12 +110,7 @@ export function diffManifestFiles(localManifest, remoteManifest) {
     : {};
 
   // Detect minimal/sparse install by checking if major optional groups are absent locally
-  const localKeys = Object.keys(localFiles);
-  const isSparseLocal =
-    localKeys.length > 0 &&
-    (!localFiles['styles/10-light-codex.css'] ||
-      !localFiles['i18n.json'] ||
-      !localFiles['runtime/50-telemetry-ui.js']);
+  const isSparseLocal = isSparseLocalManifest(localFiles);
 
   const changed = [];
   const added = [];
@@ -219,20 +243,6 @@ export async function checkForUpdates({
   };
 }
 
-function copyDirRecursive(src, dest) {
-  fs.mkdirSync(dest, { recursive: true });
-  for (const item of fs.readdirSync(src)) {
-    const s = path.join(src, item);
-    const d = path.join(dest, item);
-    const st = fs.statSync(s);
-    if (st.isDirectory()) {
-      copyDirRecursive(s, d);
-    } else {
-      fs.copyFileSync(s, d);
-    }
-  }
-}
-
 function verifyBufferSha256(buf, expectedSha256) {
   const actual = crypto.createHash('sha256').update(buf).digest('hex');
   if (actual === expectedSha256) return { ok: true, buf };
@@ -267,12 +277,14 @@ export async function applyPluginUpdate({
   fetchBuffer = defaultFetchBuffer,
   scheduleRestart = true
 } = {}) {
-  const cleanRef = /^[a-zA-Z0-9._/-]{1,64}$/.test(String(ref || '')) ? String(ref) : UPDATE_REPO.branch;
+  const cleanRef = sanitizeGitRef(ref, UPDATE_REPO.branch);
   const installed = readInstalledManifest(targetDir);
   const targetCore = path.join(targetDir, 'core');
   const backupsDir = path.join(targetDir, 'backups');
   const targetPrev = path.join(targetDir, 'core.prev');
   const stageDir = path.join(targetDir, `.update-stage-${Date.now()}`);
+  const oldCoreSwap = path.join(targetDir, `.core-swap-${Date.now()}`);
+  let swappedCore = false;
 
   try {
     const remoteManifest = await fetchJson(buildRawGitHubUrl('core/manifest.json', cleanRef), { timeoutMs: 12000 });
@@ -286,11 +298,7 @@ export async function applyPluginUpdate({
     }
 
     const localFiles = installed.manifest?.files || {};
-    const isSparseLocal =
-      Object.keys(localFiles).length > 0 &&
-      (!localFiles['styles/10-light-codex.css'] ||
-        !localFiles['i18n.json'] ||
-        !localFiles['runtime/50-telemetry-ui.js']);
+    const isSparseLocal = isSparseLocalManifest(localFiles);
 
     // For sparse/minimal installs, only sync files present locally plus core base files
     const selectedEntries = entries.filter(([rel]) => {
@@ -336,10 +344,26 @@ export async function applyPluginUpdate({
     const finalManifest = Object.assign({}, remoteManifest, { files: verifiedManifestFiles });
     fs.writeFileSync(path.join(stageCore, 'manifest.json'), JSON.stringify(finalManifest, null, 2) + '\n', 'utf8');
 
-    // Download top-level scripts/docs (best-effort for docs, verified JSON for package.json)
+    // Download top-level scripts/docs (install.mjs requires SHA-256 verification against manifest.topFiles)
     const stageTop = path.join(stageDir, 'top');
     fs.mkdirSync(stageTop, { recursive: true });
+    const remoteTopFiles =
+      remoteManifest.topFiles && typeof remoteManifest.topFiles === 'object' ? remoteManifest.topFiles : {};
     for (const topFile of TOP_LEVEL_SYNC_FILES) {
+      if (topFile === 'install.mjs') {
+        const expectedSha = remoteTopFiles['install.mjs']?.sha256;
+        if (typeof expectedSha !== 'string' || !expectedSha) {
+          // Refuse to overwrite executable install.mjs without a verified SHA-256 in manifest
+          continue;
+        }
+        const rawBuf = await fetchBuffer(buildRawGitHubUrl(topFile, cleanRef), { timeoutMs: 10000 });
+        const check = verifyBufferSha256(rawBuf, expectedSha);
+        if (!check.ok) {
+          throw new Error('SHA-256 mismatch for install.mjs');
+        }
+        fs.writeFileSync(path.join(stageTop, topFile), check.buf);
+        continue;
+      }
       try {
         const buf = await fetchBuffer(buildRawGitHubUrl(topFile, cleanRef), { timeoutMs: 10000 });
         if (topFile === 'package.json') {
@@ -351,7 +375,7 @@ export async function applyPluginUpdate({
       }
     }
 
-    // Create rollback backup before modifying core/
+    // Create rollback backup before modifying core/ and install.mjs
     let backupDir = null;
     if (fs.existsSync(targetCore)) {
       const stamp = new Date().toISOString().replace(/[:.]/g, '-');
@@ -360,11 +384,31 @@ export async function applyPluginUpdate({
       copyDirRecursive(targetCore, backupDir);
       fs.rmSync(targetPrev, { recursive: true, force: true });
       copyDirRecursive(targetCore, targetPrev);
+      const localInstall = path.join(targetDir, 'install.mjs');
+      if (fs.existsSync(localInstall)) {
+        try {
+          fs.copyFileSync(localInstall, path.join(backupDir, 'install.mjs.bak'));
+          fs.copyFileSync(localInstall, path.join(targetPrev, 'install.mjs.bak'));
+        } catch {}
+      }
     }
 
-    // Replace core/ atomically from verified staging copy (never touches user/)
-    fs.rmSync(targetCore, { recursive: true, force: true });
-    copyDirRecursive(stageCore, targetCore);
+    // Replace core/ atomically via same-volume rename with rollback on failure (never touches user/)
+    if (fs.existsSync(targetCore)) {
+      fs.renameSync(targetCore, oldCoreSwap);
+      swappedCore = true;
+    }
+    try {
+      fs.renameSync(stageCore, targetCore);
+    } catch {
+      copyDirRecursive(stageCore, targetCore);
+    }
+    if (swappedCore) {
+      swappedCore = false;
+      try {
+        fs.rmSync(oldCoreSwap, { recursive: true, force: true });
+      } catch {}
+    }
 
     for (const topFile of TOP_LEVEL_SYNC_FILES) {
       const stagedTopFile = path.join(stageTop, topFile);
@@ -433,6 +477,16 @@ export async function applyPluginUpdate({
       error: ''
     };
   } catch (err) {
+    if (swappedCore && fs.existsSync(oldCoreSwap)) {
+      try {
+        if (fs.existsSync(targetCore)) fs.rmSync(targetCore, { recursive: true, force: true });
+        fs.renameSync(oldCoreSwap, targetCore);
+      } catch {
+        try {
+          if (fs.existsSync(targetPrev)) copyDirRecursive(targetPrev, targetCore);
+        } catch {}
+      }
+    }
     try {
       if (fs.existsSync(stageDir)) fs.rmSync(stageDir, { recursive: true, force: true });
     } catch {}

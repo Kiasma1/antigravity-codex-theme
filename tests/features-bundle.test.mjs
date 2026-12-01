@@ -45,6 +45,8 @@ test('parseFeatureSelection resolves --only and --without flags cleanly', () => 
     theme: false,
     i18n: true,
     metrics: true,
+    quota: true,
+    quotaSidebar: true,
     deadlockHealer: false,
     zoomShortcuts: false,
     promptSuggestions: false,

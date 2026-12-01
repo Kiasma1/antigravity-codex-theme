@@ -6,7 +6,14 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { DEFAULT_ALLOWED_ORIGINS, extractJsoncNumberProperty, stripUtf8Bom } from '../shared.mjs';
+import {
+  DEFAULT_ALLOWED_ORIGINS,
+  VALID_PROMPT_MODEL_RE,
+  extractJsoncNumberProperty,
+  normalizeSshHosts,
+  readJsonSafe as sharedReadJsonSafe,
+  stripUtf8Bom
+} from '../shared.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -37,12 +44,7 @@ export function parseDaemonCliArgs(argv = process.argv.slice(2)) {
 }
 
 export function readJsonSafe(filePath, fallback = {}) {
-  try {
-    if (!fs.existsSync(filePath)) return fallback;
-    return JSON.parse(stripUtf8Bom(fs.readFileSync(filePath, 'utf8')));
-  } catch {
-    return fallback;
-  }
+  return sharedReadJsonSafe(filePath, fallback);
 }
 
 export function readTextSafe(filePath, fallback = '') {
@@ -169,8 +171,6 @@ const EDITABLE_MODULE_KEYS = new Set([
 const VALID_QUOTA_STYLES = new Set(['segments', 'bar', 'rings', 'gauge', 'dots', 'compact']);
 const VALID_QUOTA_OTHER_STYLES = new Set(['lines', 'text', 'segments', 'rings', 'rows', 'hidden']);
 const VALID_FONT_MODES = new Set(['global', 'split']);
-const VALID_SSH_HOST_RE = /^[a-zA-Z0-9_@][a-zA-Z0-9._:@-]{0,127}$/;
-const VALID_SUGGEST_MODEL_RE = /^[a-zA-Z0-9._:/-]{2,80}$/;
 
 function sanitizeFontField(raw) {
   let s = String(raw || '')
@@ -245,21 +245,12 @@ export function sanitizeConfigPatch(currentCfg, patch) {
   }
   if (typeof patch.promptSuggestionModel === 'string') {
     const m = patch.promptSuggestionModel.trim();
-    if (m && !m.startsWith('-') && VALID_SUGGEST_MODEL_RE.test(m)) {
+    if (m && !m.startsWith('-') && VALID_PROMPT_MODEL_RE.test(m)) {
       base.promptSuggestionModel = m;
     }
   }
   if (Array.isArray(patch.sshHosts)) {
-    const out = [];
-    const seen = new Set();
-    for (const raw of patch.sshHosts) {
-      const h = String(raw || '').trim();
-      if (!h || h.startsWith('-') || !VALID_SSH_HOST_RE.test(h) || seen.has(h)) continue;
-      seen.add(h);
-      out.push(h);
-      if (out.length >= 32) break;
-    }
-    base.sshHosts = out;
+    base.sshHosts = normalizeSshHosts(patch.sshHosts, 32);
   }
 
   if (patch.activityView && typeof patch.activityView === 'object') {
@@ -461,7 +452,7 @@ export function createBundleController({
 
     const rawPromptModel = typeof userCfg.promptSuggestionModel === 'string' ? userCfg.promptSuggestionModel.trim() : '';
     const promptSuggestionModel =
-      rawPromptModel && !rawPromptModel.startsWith('-') && /^[a-zA-Z0-9._:/-]+$/.test(rawPromptModel)
+      rawPromptModel && !rawPromptModel.startsWith('-') && VALID_PROMPT_MODEL_RE.test(rawPromptModel)
         ? rawPromptModel
         : 'gemini-3.8-flash-low';
 
@@ -616,7 +607,22 @@ export function createBundleController({
     const cfgPath = path.join(effectiveUserDir, 'config.json');
     try {
       fs.mkdirSync(effectiveUserDir, { recursive: true });
-      const current = readJsonSafe(cfgPath, {});
+      let current = {};
+      if (fs.existsSync(cfgPath)) {
+        const rawText = stripUtf8Bom(fs.readFileSync(cfgPath, 'utf8')).trim();
+        if (rawText) {
+          let parsed;
+          try {
+            parsed = JSON.parse(rawText);
+          } catch {
+            return { ok: false, error: 'user/config.json contains invalid JSON; refusing to overwrite' };
+          }
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            return { ok: false, error: 'user/config.json root must be an object; refusing to overwrite' };
+          }
+          current = parsed;
+        }
+      }
       const next = sanitizeConfigPatch(current, patch);
       const serialized = JSON.stringify(next, null, 2) + '\n';
       const tmpPath = `${cfgPath}.tmp.${process.pid}.${Date.now()}`;

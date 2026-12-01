@@ -246,10 +246,13 @@
       function extractNodeFiberCascadeId(node, boundaryEl) {
         try {
           if (!node) return '';
-          const fk = Object.keys(node).find(
-            (k) => k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$')
-          );
-          let cur = fk ? node[fk] : null;
+          let cur = typeof getReactFiber === 'function' ? getReactFiber(node) : null;
+          if (!cur) {
+            const fk = Object.keys(node).find(
+              (k) => k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$')
+            );
+            cur = fk ? node[fk] : null;
+          }
           for (let i = 0; i < 40 && cur; i++, cur = cur.return) {
             if (
               boundaryEl &&
@@ -899,6 +902,7 @@
             continue;
           }
 
+          const wasNewOrHidden = !overlay || overlay.hidden;
           if (!overlay) {
             try {
               if (typeof getComputedStyle === 'function' && getComputedStyle(host).position === 'static') {
@@ -928,18 +932,20 @@
             createdOverlays.add(overlay);
           }
 
-          try {
-            if (typeof getComputedStyle === 'function') {
-              const cs = getComputedStyle(editor);
-              if (cs) {
-                overlay.style.paddingTop = cs.paddingTop;
-                overlay.style.paddingLeft = cs.paddingLeft;
-                overlay.style.paddingRight = cs.paddingRight;
-                overlay.style.fontSize = cs.fontSize;
-                overlay.style.lineHeight = cs.lineHeight;
+          if (wasNewOrHidden) {
+            try {
+              if (typeof getComputedStyle === 'function') {
+                const cs = getComputedStyle(editor);
+                if (cs) {
+                  overlay.style.paddingTop = cs.paddingTop;
+                  overlay.style.paddingLeft = cs.paddingLeft;
+                  overlay.style.paddingRight = cs.paddingRight;
+                  overlay.style.fontSize = cs.fontSize;
+                  overlay.style.lineHeight = cs.lineHeight;
+                }
               }
-            }
-          } catch {}
+            } catch {}
+          }
 
           const textEl = overlay.querySelector('.ag-prompt-ghost-text');
           if (textEl && textEl.textContent !== activeText) {

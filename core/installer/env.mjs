@@ -7,7 +7,8 @@ import os from 'node:os';
 import {
   isAllowedOrigin,
   fetchTargetsFromPort,
-  inspectJsoncRootObject
+  inspectJsoncRootObject,
+  readPortFromFile
 } from '../shared.mjs';
 import { readHostVersionAndProcesses } from './cdp-launch.mjs';
 
@@ -28,7 +29,6 @@ export async function detectEnvironment(channel = 'auto') {
   const nodeVer = process.versions.node;
   const [major, minor] = nodeVer.split('.').map((n) => parseInt(n, 10));
   const nodeMinOk = major > 22 || (major === 22 && minor >= 13);
-  const nodeBasicOk = nodeMinOk;
 
   let sqliteAvailable = false;
   try {
@@ -94,17 +94,27 @@ export async function detectEnvironment(channel = 'auto') {
     portFileExists
   });
 
-  const activeRunningChannel = hostRuntime.runningProcesses[0]?.channel || primaryChannel;
+  const runningChannel = hostRuntime.runningProcesses[0]?.channel || null;
   const preferredPortFile =
-    channelsMap[activeRunningChannel]?.portFile ||
-    (chInfo.portFileExists ? chInfo.portFile : insidersInfo.portFileExists ? insidersInfo.portFile : chInfo.portFile);
+    channel === 'stable'
+      ? stableInfo.portFile
+      : channel === 'insiders'
+      ? insidersInfo.portFile
+      : (runningChannel && channelsMap[runningChannel]?.portFile) ||
+        (stableInfo.portFileExists ? stableInfo.portFile : insidersInfo.portFileExists ? insidersInfo.portFile : stableInfo.portFile);
+
+  const appExists =
+    channel === 'stable'
+      ? stableInfo.appExists || hostRuntime.runningProcesses.some((p) => p.channel === 'stable')
+      : channel === 'insiders'
+      ? insidersInfo.appExists || hostRuntime.runningProcesses.some((p) => p.channel === 'insiders')
+      : stableInfo.appExists || insidersInfo.appExists || hostRuntime.runningProcesses.length > 0;
 
   return {
     nodeVer,
     major,
     minor,
     nodeMinOk,
-    nodeBasicOk,
     sqliteAvailable,
     tier:
       nodeMinOk && sqliteAvailable
@@ -113,7 +123,7 @@ export async function detectEnvironment(channel = 'auto') {
         ? 'STANDARD (>= 22.13.0, Codex Theme + i18n; node:sqlite unavailable)'
         : 'UNSUPPORTED (< 22.13.0, requires Node >= 22.13.0)',
     channel,
-    appExists: chInfo.appExists || insidersInfo.appExists || hostRuntime.runningProcesses.length > 0,
+    appExists,
     appVersion: hostRuntime.appVersion,
     cdpStatus,
     launcherInstalled: hostRuntime.launcherInstalled,
@@ -176,13 +186,16 @@ export async function inspectLiveWindow(portFileOrEnv, fallbackPort = 9222) {
   const candidatePorts = [];
 
   if (portFileOrEnv && typeof portFileOrEnv === 'object' && portFileOrEnv.channels) {
+    const ch = portFileOrEnv.channel || 'auto';
+    const allowStable = ch !== 'insiders';
+    const allowInsiders = ch !== 'stable';
     if (portFileOrEnv.portFile) candidateFiles.push(portFileOrEnv.portFile);
-    if (portFileOrEnv.channels.stable?.portFile) candidateFiles.push(portFileOrEnv.channels.stable.portFile);
-    if (portFileOrEnv.channels.insiders?.portFile) candidateFiles.push(portFileOrEnv.channels.insiders.portFile);
+    if (allowStable && portFileOrEnv.channels.stable?.portFile) candidateFiles.push(portFileOrEnv.channels.stable.portFile);
+    if (allowInsiders && portFileOrEnv.channels.insiders?.portFile) candidateFiles.push(portFileOrEnv.channels.insiders.portFile);
     const stableFb = Number(portFileOrEnv.channels.stable?.fallbackPort) || 9222;
     const insidersFb = Number(portFileOrEnv.channels.insiders?.fallbackPort) || 9223;
-    if (portFileOrEnv.channels.stable?.appExists !== false) candidatePorts.push(stableFb);
-    if (portFileOrEnv.channels.insiders?.appExists) candidatePorts.push(insidersFb);
+    if (allowStable && portFileOrEnv.channels.stable?.appExists !== false) candidatePorts.push(stableFb);
+    if (allowInsiders && (ch === 'insiders' || portFileOrEnv.channels.insiders?.appExists)) candidatePorts.push(insidersFb);
   } else if (typeof portFileOrEnv === 'string' && portFileOrEnv) {
     candidateFiles.push(portFileOrEnv);
     if (fallbackPort > 0) candidatePorts.push(fallbackPort);
@@ -192,20 +205,33 @@ export async function inspectLiveWindow(portFileOrEnv, fallbackPort = 9222) {
 
   const evaluatePageState = (candidate) =>
     new Promise((resolve) => {
-      const ws = new WebSocket(candidate.webSocketDebuggerUrl);
+      let settled = false;
+      const done = (val) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(val);
+      };
+      let ws;
       const timer = setTimeout(() => {
         try {
-          ws.close();
+          ws?.close();
         } catch {}
-        resolve(null);
+        done(null);
       }, 2000);
+      try {
+        ws = new WebSocket(candidate.webSocketDebuggerUrl);
+      } catch {
+        return done(null);
+      }
       ws.addEventListener('open', () => {
-        ws.send(
-          JSON.stringify({
-            id: 1,
-            method: 'Runtime.evaluate',
-            params: {
-              expression: `(() => ({
+        try {
+          ws.send(
+            JSON.stringify({
+              id: 1,
+              method: 'Runtime.evaluate',
+              params: {
+                expression: `(() => ({
                 __isHost: !!(
                   (window.location && window.location.protocol === 'vscode-file:') ||
                   (window.__APP_CONFIG__ && window.__APP_CONFIG__.productName === 'antigravity') ||
@@ -229,25 +255,27 @@ export async function inspectLiveWindow(portFileOrEnv, fallbackPort = 9222) {
                 pillMounted: !!document.getElementById('ag-live-metrics-pill'),
                 pillText: document.getElementById('ag-live-metrics-pill')?.textContent || null
               }))()`,
-              returnByValue: true
-            }
-          })
-        );
+                returnByValue: true
+              }
+            })
+          );
+        } catch {
+          done(null);
+        }
       });
       ws.addEventListener('message', (ev) => {
         try {
           const msg = JSON.parse(String(ev.data));
           if (msg.id === 1) {
-            clearTimeout(timer);
-            ws.close();
-            resolve(msg.result?.result?.value || null);
+            try {
+              ws.close();
+            } catch {}
+            done(msg.result?.result?.value || null);
           }
         } catch {}
       });
-      ws.addEventListener('error', () => {
-        clearTimeout(timer);
-        resolve(null);
-      });
+      ws.addEventListener('error', () => done(null));
+      ws.addEventListener('close', () => done(null));
     });
 
   const probeTargetsOnPort = async (candidatePort, targets, { requireConfirmedHost = false } = {}) => {
@@ -307,10 +335,9 @@ export async function inspectLiveWindow(portFileOrEnv, fallbackPort = 9222) {
   const triedPorts = new Set();
 
   for (const pf of candidateFiles) {
-    if (pf && fs.existsSync(pf)) {
-      const raw = fs.readFileSync(pf, 'utf8').trim();
-      const parsed = parseInt(raw.split(/\r?\n/)[0], 10);
-      if (parsed > 0 && !triedPorts.has(parsed)) {
+    if (pf) {
+      const parsed = readPortFromFile(pf);
+      if (parsed && !triedPorts.has(parsed)) {
         triedPorts.add(parsed);
         const res = await fetchTargetsFromPort(parsed);
         if (res.length > 0) {

@@ -1,12 +1,421 @@
 /*
  * antigravity-codex-theme · User Custom CSS Overrides (Hot-Reloaded)
  *
- * Add your custom rules below. Changes are automatically picked up by the
- * daemon within ~2.5s without restarting Antigravity.
- *
- * Useful selectors / tokens:
- *   html[data-ag-preset="codex-pure-white"]   (Light Codex pure-white mode)
- *   html[data-ag-theme-mode="dark"]           (Codex Charcoal Dark mode)
- *   #ag-live-metrics-pill                     (Centered status & telemetry bar)
- *   #ag-live-metrics-tooltip                  (Bento detail card)
+ * 1. Clickable session mode status pills (Ponytail / ADHD) in the Settings row
+ * 2. Hover-reveal "My Prompts" jump outline + Alt+Up/Down navigation highlight
+ * 3. Model Quota clarity: explicit "剩" prefix + battery-green remaining semantics
  */
+
+/* ==========================================================================
+ * 1. Session Mode Pills (Ponytail / ADHD)
+ * ========================================================================== */
+#ag-session-modes {
+  --ag-sm-on-bg: rgba(16, 185, 129, 0.12);
+  --ag-sm-on-bd: rgba(16, 185, 129, 0.28);
+  --ag-sm-on-fg: #047857;
+  --ag-sm-on-dot: #10b981;
+  --ag-sm-on-hover-bg: rgba(16, 185, 129, 0.2);
+  --ag-sm-on-hover-bd: rgba(16, 185, 129, 0.45);
+  --ag-sm-off-bg: rgba(15, 23, 42, 0.045);
+  --ag-sm-off-bd: rgba(15, 23, 42, 0.1);
+  --ag-sm-off-fg: #9ca3af;
+  --ag-sm-off-dot: #d1d5db;
+  --ag-sm-off-hover-bg: rgba(15, 23, 42, 0.09);
+  --ag-sm-off-hover-bd: rgba(15, 23, 42, 0.2);
+
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  user-select: none;
+}
+
+#ag-session-modes[hidden] {
+  display: none !important;
+}
+
+:is(html[data-ag-theme-mode="dark"], html.dark, body.dark, body.theme-dark, body[data-agy-theme].dark) #ag-session-modes {
+  --ag-sm-on-bg: rgba(52, 211, 153, 0.14);
+  --ag-sm-on-bd: rgba(52, 211, 153, 0.3);
+  --ag-sm-on-fg: #6ee7b7;
+  --ag-sm-on-dot: #34d399;
+  --ag-sm-on-hover-bg: rgba(52, 211, 153, 0.24);
+  --ag-sm-on-hover-bd: rgba(52, 211, 153, 0.5);
+  --ag-sm-off-bg: rgba(255, 255, 255, 0.055);
+  --ag-sm-off-bd: rgba(255, 255, 255, 0.1);
+  --ag-sm-off-fg: #71717a;
+  --ag-sm-off-dot: #52525b;
+  --ag-sm-off-hover-bg: rgba(255, 255, 255, 0.11);
+  --ag-sm-off-hover-bd: rgba(255, 255, 255, 0.22);
+}
+
+#ag-session-modes .ag-sm-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 999px;
+  border: 1px solid var(--ag-sm-off-bd);
+  background: var(--ag-sm-off-bg);
+  color: var(--ag-sm-off-fg);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  cursor: pointer;
+  outline: none;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, opacity 140ms ease, transform 120ms ease;
+}
+
+#ag-session-modes .ag-sm-pill:hover,
+#ag-session-modes .ag-sm-pill:focus-visible {
+  background: var(--ag-sm-off-hover-bg);
+  border-color: var(--ag-sm-off-hover-bd);
+}
+
+#ag-session-modes .ag-sm-pill:active {
+  transform: scale(0.96);
+}
+
+#ag-session-modes .ag-sm-pill[data-state="on"] {
+  background: var(--ag-sm-on-bg);
+  border-color: var(--ag-sm-on-bd);
+  color: var(--ag-sm-on-fg);
+}
+
+#ag-session-modes .ag-sm-pill[data-state="on"]:hover,
+#ag-session-modes .ag-sm-pill[data-state="on"]:focus-visible {
+  background: var(--ag-sm-on-hover-bg);
+  border-color: var(--ag-sm-on-hover-bd);
+}
+
+#ag-session-modes .ag-sm-pill[data-state="loading"] {
+  opacity: 0.45;
+  cursor: default;
+}
+
+#ag-session-modes .ag-sm-pill[data-disabled="true"] {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+#ag-session-modes .ag-sm-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--ag-sm-off-dot);
+}
+
+#ag-session-modes .ag-sm-pill[data-state="on"] .ag-sm-dot {
+  background: var(--ag-sm-on-dot);
+}
+
+/* ==========================================================================
+ * 2. Long Conversation "My Prompts" Floating Outline (Right-Edge Rail)
+ * ========================================================================== */
+#ag-qnav-root {
+  --ag-qn-bg: rgba(255, 255, 255, 0.96);
+  --ag-qn-bd: rgba(15, 23, 42, 0.10);
+  --ag-qn-fg: #18181b;
+  --ag-qn-mut: #6b7280;
+  --ag-qn-hover: rgba(15, 23, 42, 0.055);
+  --ag-qn-active-bg: rgba(43, 127, 255, 0.10);
+  --ag-qn-active-fg: #1d4ed8;
+  --ag-qn-tick: rgba(15, 23, 42, 0.22);
+  --ag-qn-tick-active: #2b7fff;
+  --ag-qn-shadow: 0 12px 28px -6px rgba(15, 23, 42, 0.15), 0 2px 8px -2px rgba(15, 23, 42, 0.06);
+
+  position: fixed;
+  z-index: 35;
+  display: flex;
+  align-items: center;
+  pointer-events: none;
+  user-select: none;
+  font-family: var(--font-sans, Inter, -apple-system, BlinkMacSystemFont, "PingFang SC", system-ui, sans-serif);
+}
+
+#ag-qnav-root[hidden] {
+  display: none !important;
+}
+
+:is(html[data-ag-theme-mode="dark"], html.dark, body.dark, body.theme-dark, body[data-agy-theme].dark) #ag-qnav-root {
+  --ag-qn-bg: rgba(28, 28, 32, 0.96);
+  --ag-qn-bd: rgba(255, 255, 255, 0.11);
+  --ag-qn-fg: #ececef;
+  --ag-qn-mut: #9ca3af;
+  --ag-qn-hover: rgba(255, 255, 255, 0.075);
+  --ag-qn-active-bg: rgba(96, 165, 250, 0.16);
+  --ag-qn-active-fg: #93c5fd;
+  --ag-qn-tick: rgba(255, 255, 255, 0.24);
+  --ag-qn-tick-active: #60a5fa;
+  --ag-qn-shadow: 0 14px 32px -6px rgba(0, 0, 0, 0.52), 0 2px 8px rgba(0, 0, 0, 0.3);
+}
+
+.ag-qnav-rail {
+  pointer-events: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 5px;
+  padding: 8px 4px 8px 10px;
+  cursor: pointer;
+}
+
+.ag-qnav-tick {
+  width: 9px;
+  height: 2.5px;
+  border-radius: 999px;
+  background: var(--ag-qn-tick);
+  transition: width 150ms ease, background-color 150ms ease, opacity 150ms ease;
+}
+
+.ag-qnav-rail:hover .ag-qnav-tick {
+  width: 12px;
+}
+
+.ag-qnav-tick[data-active="true"] {
+  width: 16px !important;
+  background: var(--ag-qn-tick-active);
+}
+
+.ag-qnav-panel {
+  position: absolute;
+  right: 22px;
+  top: 50%;
+  transform: translateY(-50%) translateX(6px);
+  width: 248px;
+  max-height: min(56vh, 420px);
+  display: flex;
+  flex-direction: column;
+  border-radius: 11px;
+  border: 1px solid var(--ag-qn-bd);
+  background: var(--ag-qn-bg);
+  color: var(--ag-qn-fg);
+  box-shadow: var(--ag-qn-shadow);
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition: opacity 150ms ease, transform 150ms ease, visibility 150ms ease;
+}
+
+#ag-qnav-root[data-open="true"] .ag-qnav-panel {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transform: translateY(-50%) translateX(0);
+}
+
+.ag-qnav-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 7px 10px 6px;
+  border-bottom: 1px solid var(--ag-qn-bd);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ag-qn-fg);
+}
+
+.ag-qnav-kbd {
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid var(--ag-qn-bd);
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace) !important;
+  font-size: 9.5px !important;
+  font-weight: 500 !important;
+  color: var(--ag-qn-mut) !important;
+  background: transparent !important;
+}
+
+.ag-qnav-list {
+  overflow-y: auto;
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ag-qnav-item {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  padding: 5px 7px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--ag-qn-fg);
+  font: inherit;
+  font-size: 11.5px;
+  line-height: 1.35;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 110ms ease, color 110ms ease;
+}
+
+.ag-qnav-item:hover {
+  background: var(--ag-qn-hover);
+}
+
+.ag-qnav-item[data-active="true"] {
+  background: var(--ag-qn-active-bg);
+  color: var(--ag-qn-active-fg);
+  font-weight: 550;
+}
+
+.ag-qnav-idx {
+  flex-shrink: 0;
+  min-width: 18px;
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+  font-variant-numeric: tabular-nums;
+  font-size: 10px;
+  color: var(--ag-qn-mut);
+  text-align: right;
+}
+
+.ag-qnav-item[data-active="true"] .ag-qnav-idx {
+  color: var(--ag-qn-active-fg);
+}
+
+.ag-qnav-txt {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@keyframes ag-qnav-flash-anim {
+  0% {
+    box-shadow: 0 0 0 2px rgba(43, 127, 255, 0.55);
+  }
+  100% {
+    box-shadow: 0 0 0 2px rgba(43, 127, 255, 0);
+  }
+}
+
+.ag-qnav-target-flash {
+  border-radius: 10px;
+  animation: ag-qnav-flash-anim 1.15s ease-out 1;
+}
+
+/* ==========================================================================
+ * 3. Shared Minimal Action Toast
+ * ========================================================================== */
+#ag-u-toast {
+  position: fixed;
+  left: 50%;
+  bottom: 20px;
+  z-index: 2147483640;
+  transform: translateX(-50%) translateY(8px);
+  max-width: min(420px, calc(100vw - 32px));
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid rgba(15, 23, 42, 0.12);
+  background: rgba(24, 24, 27, 0.92);
+  color: #f9fafb;
+  font-family: var(--font-sans, Inter, -apple-system, BlinkMacSystemFont, "PingFang SC", system-ui, sans-serif);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.3;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  box-shadow: 0 8px 24px -4px rgba(15, 23, 42, 0.28);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 160ms ease, transform 160ms ease;
+}
+
+#ag-u-toast[data-visible="true"] {
+  opacity: 1;
+  transform: translateX(-50%) translateY(0);
+}
+
+#ag-u-toast[data-tone="warn"] {
+  background: rgba(146, 64, 14, 0.94);
+  border-color: rgba(251, 191, 36, 0.35);
+}
+
+:is(html[data-ag-theme-mode="dark"], html.dark, body.dark, body.theme-dark, body[data-agy-theme].dark) #ag-u-toast {
+  background: rgba(236, 236, 239, 0.95);
+  color: #141417;
+  border-color: rgba(255, 255, 255, 0.2);
+}
+
+:is(html[data-ag-theme-mode="dark"], html.dark, body.dark, body.theme-dark, body[data-agy-theme].dark) #ag-u-toast[data-tone="warn"] {
+  background: rgba(180, 83, 9, 0.95);
+  color: #fffbeb;
+}
+
+/* ==========================================================================
+ * 4. Model Quota: Eliminate 0%/100% Ambiguity & Clarify Hierarchy
+ * ========================================================================== */
+#ag-quota,
+.ag-quota-tt {
+  --ag-q-fill: #10b981;
+  --ag-q-track: rgba(15, 23, 42, 0.13);
+  --ag-q-low: #d97706;
+  --ag-q-low-text: #b45309;
+  --ag-q-crit: #dc2626;
+}
+
+:is(html[data-ag-theme-mode="dark"] body, html.dark body, body.dark, body.theme-dark, body[data-agy-theme].dark) :is(#ag-quota, .ag-quota-tt) {
+  --ag-q-fill: #34d399;
+  --ag-q-track: rgba(255, 255, 255, 0.15);
+  --ag-q-low: #f59e0b;
+  --ag-q-low-text: #fbbf24;
+  --ag-q-crit: #f87171;
+}
+
+/* Explicit "剩" prefix so 100% = full remaining, 0% = depleted at a glance */
+#ag-quota .ag-quota-tile-top b::before,
+#ag-quota .ag-quota-oi b::before,
+#ag-quota .ag-quota-pct::before,
+#ag-quota .ag-quota-crow b::before,
+#ag-quota .ag-quota-orow b::before,
+#ag-quota .ag-quota-o-tcol b::before,
+.ag-quota-tt .ag-quota-oi b::before {
+  content: "剩";
+  margin-right: 1px;
+  font-size: 0.82em;
+  font-weight: 500;
+  color: var(--ag-q-sc);
+}
+
+#ag-quota .ag-quota-tile-top,
+:is(#ag-quota, .ag-quota-tt) .ag-quota-oi {
+  white-space: nowrap;
+}
+
+#ag-quota .ag-quota-crow,
+#ag-quota .ag-quota-orow {
+  grid-template-columns: 22px 1fr max-content max-content;
+}
+
+#ag-quota {
+  transition: background-color 140ms ease;
+}
+
+#ag-quota:hover {
+  background: var(--ag-q-wl-bg);
+}
+
+#ag-quota .ag-quota-sep {
+  height: 1px;
+  margin: 7px 0 6px;
+  background: var(--ag-q-line);
+}
+
+#ag-quota .ag-quota-o {
+  opacity: 0.68;
+  transition: opacity 140ms ease;
+}
+
+#ag-quota:hover .ag-quota-o {
+  opacity: 0.94;
+}

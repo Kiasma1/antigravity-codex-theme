@@ -651,11 +651,14 @@
       }
 
       function escHtml(s) {
-        return String(s || '')
+        if (typeof escapeHtmlShared === 'function') return escapeHtmlShared(s);
+        if (s === null || s === undefined) return '';
+        return String(s)
           .replace(/&/g, '&amp;')
           .replace(/</g, '&lt;')
           .replace(/>/g, '&gt;')
-          .replace(/"/g, '&quot;');
+          .replace(/"/g, '&quot;')
+          .replace(/'/g, '&#39;');
       }
 
       function findSelectedModelInfo(modelId) {
@@ -2967,7 +2970,7 @@
 
       const observer =
         typeof MutationObserver !== 'undefined'
-          ? new MutationObserver(() => {
+          ? new MutationObserver((mutations) => {
               if (activeDlg) {
                 const navOk = document.getElementById('ag-settings-nav-wrap');
                 const paneOk = document.getElementById('ag-settings-pane');
@@ -2976,10 +2979,29 @@
                 }
                 return;
               }
-              if (
-                window.location.search.includes('settingsOpen=true') ||
-                document.querySelector('[data-testid="settings-sidebar"]')
-              ) {
+              if (window.location.search.includes('settingsOpen=true')) {
+                scheduleScan(80);
+                return;
+              }
+              if (Array.isArray(mutations) && mutations.length > 0) {
+                for (let i = 0; i < mutations.length; i++) {
+                  const added = mutations[i] && mutations[i].addedNodes;
+                  if (!added || !added.length) continue;
+                  for (let j = 0; j < added.length; j++) {
+                    const n = added[j];
+                    if (!n || n.nodeType !== 1) continue;
+                    if (
+                      (typeof n.matches === 'function' &&
+                        n.matches('[role="dialog"], .settings-modal-container, [data-testid="settings-sidebar"]')) ||
+                      (typeof n.querySelector === 'function' &&
+                        n.querySelector('[data-testid="settings-sidebar"]'))
+                    ) {
+                      scheduleScan(80);
+                      return;
+                    }
+                  }
+                }
+              } else if (document.querySelector('[data-testid="settings-sidebar"]')) {
                 scheduleScan(80);
               }
             })
@@ -3030,13 +3052,6 @@
           }
           hideModelMenus({ restoreFocus: false });
           hideFontMenu({ restoreFocus: false });
-          const oldPopovers = [
-            document.getElementById('ag-settings-model-menu'),
-            document.getElementById('ag-settings-effort-menu'),
-            document.getElementById('ag-settings-font-menu')
-          ];
-          oldPopovers.forEach((el) => { if (el) el.remove(); });
-          // Preserve nav & pane nodes across hot-reloads only if modal is closed? Remove cleanly so new bundle re-mounts fresh with preserved __ag_settings_tab_open!
           cleanupCodexSettingsDom();
           try { delete window.__ag_on_settings_state; } catch { window.__ag_on_settings_state = null; }
         });

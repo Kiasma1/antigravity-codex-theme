@@ -200,7 +200,7 @@ test('inspectDaemonPidStatus distinguishes dead, daemon, other, and unknown acro
     'unknown'
   );
 
-  // Windows CIM fails but tasklist fallback confirms node.exe -> 'daemon'
+  // Windows CIM fails and tasklist cannot verify command line -> must return 'unknown' (never kill unrelated node.exe)
   assert.equal(
     inspectDaemonPidStatus(19364, [], {
       platform: 'win32',
@@ -212,7 +212,7 @@ test('inspectDaemonPidStatus distinguishes dead, daemon, other, and unknown acro
         return { error: new Error('blocked'), status: 1, stdout: '' };
       }
     }),
-    'daemon'
+    'unknown'
   );
 
   // POSIX ps confirms daemon vs other vs timeout
@@ -459,7 +459,12 @@ test('service.mjs stops active services before process sweeping on install, rest
   );
   assert.match(
     regBody,
-    /systemctl --user enable --now \$\{SERVICE_IDS\.linuxUnit\} && systemctl --user restart \$\{SERVICE_IDS\.linuxUnit\}/,
+    /spawnSync\('systemctl', \['--user', 'enable', '--now', SERVICE_IDS\.linuxUnit\]/,
+    'Linux registerSystemService must enable unit via spawnSync'
+  );
+  assert.match(
+    regBody,
+    /spawnSync\('systemctl', \['--user', 'restart', SERVICE_IDS\.linuxUnit\]/,
     'Linux registerSystemService must explicitly restart unit so updated daemon takes effect'
   );
 

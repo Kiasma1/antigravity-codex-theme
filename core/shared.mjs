@@ -16,6 +16,70 @@ export const DEFAULT_ALLOWED_ORIGINS = [
   'plugin://swarm--'
 ];
 
+export const DAEMON_EXTRA_PATTERNS = [
+  'theme-patch',
+  'antigravity-codex-daemon.mjs',
+  'antigravity-font-daemon.mjs',
+  'antigravity-zh-daemon.mjs'
+];
+
+export const DAEMON_PID_PREFIXES = [
+  'ag-codex-daemon-',
+  'ag-theme-daemon-',
+  'ag-font-daemon-'
+];
+
+export const VALID_SSH_HOST_RE = /^[a-zA-Z0-9_@][a-zA-Z0-9._:@-]{0,127}$/;
+export const VALID_PROMPT_MODEL_RE = /^[a-zA-Z0-9._:/-]{2,80}$/;
+
+export function normalizeSshHosts(raw, maxCount = 32) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const item of raw) {
+    const h = String(item || '').trim();
+    if (!h || h.startsWith('-') || !VALID_SSH_HOST_RE.test(h) || seen.has(h)) continue;
+    seen.add(h);
+    out.push(h);
+    if (out.length >= maxCount) break;
+  }
+  return out;
+}
+
+export function readJsonSafe(filePath, fallback = null) {
+  try {
+    if (!fs.existsSync(filePath)) return fallback;
+    return JSON.parse(stripUtf8Bom(fs.readFileSync(filePath, 'utf8')));
+  } catch {
+    return fallback;
+  }
+}
+
+export function copyDirRecursive(src, dest) {
+  fs.mkdirSync(dest, { recursive: true });
+  for (const item of fs.readdirSync(src)) {
+    const s = path.join(src, item);
+    const d = path.join(dest, item);
+    const st = fs.statSync(s);
+    if (st.isDirectory()) {
+      copyDirRecursive(s, d);
+    } else {
+      fs.copyFileSync(s, d);
+    }
+  }
+}
+
+export function escapeXml(str) {
+  return String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+export const CDP_RELAUNCH_GUARD_FILE = path.join(os.tmpdir(), 'ag-codex-cdp-relaunch-guard.json');
+
 export const NON_HOST_CMD_RE =
   /--type=|--crashpad|--utility-sub-type=|--import=|sidecar_sdk|--ms-enable-electron-run-as-node/i;
 
@@ -63,33 +127,69 @@ export function parsePosixEtimeSeconds(raw) {
 export function isAllowedOrigin(urlStr, allowedOrigins = DEFAULT_ALLOWED_ORIGINS) {
   if (!urlStr || typeof urlStr !== 'string') return false;
   const origins = Array.isArray(allowedOrigins) ? allowedOrigins : DEFAULT_ALLOWED_ORIGINS;
-  return origins.some((prefix) => urlStr.startsWith(prefix));
+  let parsedUrl = null;
+  if (/^https?:\/\//i.test(urlStr)) {
+    try {
+      parsedUrl = new URL(urlStr);
+    } catch {
+      return false;
+    }
+    if (parsedUrl.username || parsedUrl.password) return false;
+  }
+  return origins.some((prefix) => {
+    if (typeof prefix !== 'string' || !prefix) return false;
+    if (/^https?:\/\//i.test(prefix)) {
+      if (!parsedUrl) return false;
+      try {
+        const parsedPrefix = new URL(prefix);
+        if (parsedUrl.protocol !== parsedPrefix.protocol) return false;
+        if (parsedUrl.hostname.toLowerCase() !== parsedPrefix.hostname.toLowerCase()) return false;
+        if (parsedPrefix.port && parsedUrl.port !== parsedPrefix.port) return false;
+        if (parsedPrefix.pathname && parsedPrefix.pathname !== '/' && !parsedUrl.pathname.startsWith(parsedPrefix.pathname)) {
+          return false;
+        }
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    return urlStr.startsWith(prefix);
+  });
 }
 
 export function readPortFromFile(portFile) {
   try {
-    const raw = fs.readFileSync(portFile, 'utf8').trim();
+    const raw = stripUtf8Bom(fs.readFileSync(portFile, 'utf8')).trim();
     const lines = raw.split(/\r?\n/);
     const port = parseInt(lines[0], 10);
-    return Number.isFinite(port) && port > 0 ? port : null;
+    return Number.isInteger(port) && port >= 1 && port <= 65535 ? port : null;
   } catch {
     return null;
   }
 }
 
 export function fetchTargetsFromPort(port, timeoutMs = 450) {
+  const numPort = Number(port);
+  if (!Number.isInteger(numPort) || numPort < 1 || numPort > 65535) {
+    return Promise.resolve([]);
+  }
   return new Promise((resolve) => {
-    const req = http.get({ host: '127.0.0.1', port, path: '/json/list', timeout: timeoutMs }, (res) => {
-      let data = '';
-      res.on('data', (c) => (data += c));
-      res.on('end', () => {
-        try {
-          resolve(JSON.parse(data));
-        } catch {
-          resolve([]);
-        }
+    let req;
+    try {
+      req = http.get({ host: '127.0.0.1', port: numPort, path: '/json/list', timeout: timeoutMs }, (res) => {
+        let data = '';
+        res.on('data', (c) => (data += c));
+        res.on('end', () => {
+          try {
+            resolve(JSON.parse(data));
+          } catch {
+            resolve([]);
+          }
+        });
       });
-    });
+    } catch {
+      return resolve([]);
+    }
     req.on('error', () => resolve([]));
     req.on('timeout', () => {
       req.destroy();
@@ -429,7 +529,8 @@ export function inspectDaemonPidStatus(
       });
       if (res?.error || res?.status !== 0) return 'unknown';
       const out = String(res.stdout || '').toLowerCase();
-      if (out.includes('node.exe')) return 'daemon';
+      // tasklist cannot verify command lines; never guess generic node.exe is our daemon
+      if (out.includes('node.exe')) return 'unknown';
       return out.trim() ? 'other' : 'unknown';
     } catch {
       return 'unknown';

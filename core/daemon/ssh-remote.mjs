@@ -12,14 +12,17 @@
 
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
+import { VALID_SSH_HOST_RE, normalizeSshHosts as sharedNormalizeSshHosts } from '../shared.mjs';
 
 export const VALID_CID_RE = /^[a-zA-Z0-9_-]{8,128}$/;
 // Must not start with '-' (prevents CLI option injection); allows user@host, aliases, IPv4/domain.
-export const VALID_HOST_RE = /^[a-zA-Z0-9_@][a-zA-Z0-9._:@-]{0,127}$/;
+export const VALID_HOST_RE = VALID_SSH_HOST_RE;
 
 const SYNC_INTERVAL_MS = 4000;
 const NOT_FOUND_COOLDOWN_MS = 25000;
 const MAX_REMOTE_SESSIONS = 24;
+const MAX_TRACKED_KEYS = 200;
+const MAX_SSH_STDOUT_BUF_BYTES = 8 * 1024 * 1024;
 const SSH_TIMEOUT_MS = 8000;
 const SSH_DEPLOY_TIMEOUT_MS = 10000;
 const SSH_IDLE_WORKER_MS = 120000;
@@ -32,8 +35,9 @@ export const REMOTE_SCRIPT_PATH = `${REMOTE_SCRIPT_DIR}/metrics_reader.py`;
 export const REMOTE_SERVE_CMD = `python3 -u ${REMOTE_SCRIPT_PATH} --serve`;
 export const REMOTE_DEPLOY_CMD =
   `mkdir -p ${REMOTE_SCRIPT_DIR}` +
-  ` && cat > ${REMOTE_SCRIPT_PATH}.tmp` +
-  ` && mv -f ${REMOTE_SCRIPT_PATH}.tmp ${REMOTE_SCRIPT_PATH}`;
+  ` && tmp="${REMOTE_SCRIPT_PATH}.tmp.$$"` +
+  ` && cat > "$tmp"` +
+  ` && mv -f "$tmp" ${REMOTE_SCRIPT_PATH}`;
 
 // Plain-text remote read-only SQLite telemetry extractor:
 // - Uses only Python stdlib (json, os, sqlite3, sys, urllib.parse) — no base64, no exec/eval, no subprocess, no network.
@@ -196,7 +200,10 @@ def query_once(cid, prev_sig, start_idx):
         return {"found": False}
     st = os.stat(p)
     wp = p + "-wal"
-    wst = os.stat(wp) if os.path.isfile(wp) else None
+    try:
+        wst = os.stat(wp)
+    except FileNotFoundError:
+        wst = None
     sig = f"{int(st.st_mtime * 1000)}:{st.st_size}|" + (
         f"{int(wst.st_mtime * 1000)}:{wst.st_size}" if wst else "0:0"
     )
@@ -388,16 +395,7 @@ export function validateSshHost(host) {
 }
 
 export function normalizeSshHosts(sshHostsConfig) {
-  if (!Array.isArray(sshHostsConfig) || sshHostsConfig.length === 0) return [];
-  const out = [];
-  const seen = new Set();
-  for (const raw of sshHostsConfig) {
-    const trimmed = String(raw || '').trim();
-    if (!validateSshHost(trimmed) || seen.has(trimmed)) continue;
-    seen.add(trimmed);
-    out.push(trimmed);
-  }
-  return out;
+  return sharedNormalizeSshHosts(sshHostsConfig, 64);
 }
 
 function encodeVarintBytes(v) {
@@ -619,13 +617,29 @@ export function createSshRemoteController({
   const workers = new Map();
   const workerInitInFlight = new Map();
   const deployBackoffUntil = new Map();
+  let stopGeneration = 0;
+
+  function setBoundedMap(map, key, val, max = MAX_TRACKED_KEYS) {
+    if (map.has(key)) map.delete(key);
+    map.set(key, val);
+    while (map.size > max) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) break;
+      map.delete(oldest);
+    }
+  }
 
   function setSessionState(cid, state) {
     if (sessionMap.has(cid)) sessionMap.delete(cid);
     sessionMap.set(cid, state);
     if (sessionMap.size > MAX_REMOTE_SESSIONS) {
       const oldestKey = sessionMap.keys().next().value;
-      if (oldestKey) sessionMap.delete(oldestKey);
+      if (oldestKey) {
+        sessionMap.delete(oldestKey);
+        cidHostMap.delete(oldestKey);
+        notFoundUntil.delete(oldestKey);
+        lastSyncAt.delete(oldestKey);
+      }
     }
   }
 
@@ -694,6 +708,12 @@ export function createSshRemoteController({
         return;
       }
 
+      if (child.stdin && typeof child.stdin.on === 'function') {
+        child.stdin.on('error', () => {
+          terminateChildCleanly(child, killTimeoutMs);
+          done(false);
+        });
+      }
       if (child.stdout && typeof child.stdout.resume === 'function') child.stdout.resume();
       if (child.stderr && typeof child.stderr.resume === 'function') child.stderr.resume();
 
@@ -816,6 +836,11 @@ export function createSshRemoteController({
     child.stdout.on('data', (chunk) => {
       if (worker.closed || workers.get(host) !== worker) return;
       stdoutBuf += chunk.toString('utf8');
+      if (stdoutBuf.length > MAX_SSH_STDOUT_BUF_BYTES) {
+        stdoutBuf = '';
+        closeWorker(host, worker);
+        return;
+      }
       const lines = stdoutBuf.split('\n');
       stdoutBuf = lines.pop() || '';
       for (const rawLine of lines) {
@@ -851,7 +876,7 @@ export function createSshRemoteController({
           continue;
         }
         if (worker.activeReq) {
-          if (msg && msg.id !== undefined && msg.id !== worker.activeReq.reqId) {
+          if (!msg || typeof msg !== 'object' || msg.id !== worker.activeReq.reqId) {
             continue;
           }
           const doneReq = worker.activeReq;
@@ -864,6 +889,11 @@ export function createSshRemoteController({
       }
     });
 
+    if (child.stdin && typeof child.stdin.on === 'function') {
+      child.stdin.on('error', () => {
+        closeWorker(host, worker);
+      });
+    }
     child.on('error', () => {
       closeWorker(host, worker);
     });
@@ -884,19 +914,26 @@ export function createSshRemoteController({
       return await workerInitInFlight.get(host);
     }
 
+    const genAtStart = stopGeneration;
     const initPromise = (async () => {
       const cur = workers.get(host);
       if (cur && !cur.closed) {
         if (cur.ready) return cur;
         const res = await cur.readyPromise;
+        if (genAtStart !== stopGeneration) return null;
         if (res?.ok && workers.get(host) === cur && !cur.closed) {
           return cur;
         }
       }
 
+      if (genAtStart !== stopGeneration) return null;
       const first = startPersistentWorker(host);
       if (!first) return null;
       const firstRes = await first.readyPromise;
+      if (genAtStart !== stopGeneration) {
+        closeWorker(host, first);
+        return null;
+      }
       if (firstRes?.ok && workers.get(host) === first && !first.closed) {
         return first;
       }
@@ -904,10 +941,14 @@ export function createSshRemoteController({
       // Missing helper script or outdated rev: install plain-text script once, then restart worker
       if (firstRes?.reason === 'closed' || firstRes?.reason === 'rev_mismatch') {
         const deployed = await deployRemoteScript(host);
-        if (!deployed) return null;
+        if (!deployed || genAtStart !== stopGeneration) return null;
         const second = startPersistentWorker(host);
         if (!second) return null;
         const secondRes = await second.readyPromise;
+        if (genAtStart !== stopGeneration) {
+          closeWorker(host, second);
+          return null;
+        }
         if (secondRes?.ok && workers.get(host) === second && !second.closed) {
           return second;
         }
@@ -952,36 +993,49 @@ export function createSshRemoteController({
 
       let hitHost = null;
       let hitData = null;
+      let hadTransientError = false;
 
       if (targetHosts.length === 1) {
         const res = await queryRemoteHost(targetHosts[0], cid, prevSig, startIdx);
         if (res?.found) {
           hitHost = targetHosts[0];
           hitData = res;
+        } else if (!res || res.error) {
+          hadTransientError = true;
+        } else if (knownHost && hosts.length > 1) {
+          cidHostMap.delete(cid);
         }
       } else {
         const results = await Promise.all(
           targetHosts.map(async (host) => {
             try {
               const res = await queryRemoteHost(host, cid, prevSig, startIdx);
-              if (res?.found) return { host, res };
-            } catch {}
+              if (res?.found) return { host, res, err: false };
+              if (!res || res.error) return { host, res: null, err: true };
+            } catch {
+              return { host, res: null, err: true };
+            }
             return null;
           })
         );
-        const found = results.find(Boolean);
+        const found = results.find((r) => r && r.res);
         if (found) {
           hitHost = found.host;
           hitData = found.res;
+        } else if (results.some((r) => r && r.err)) {
+          hadTransientError = true;
         }
       }
 
       if (!hitHost || !hitData) {
-        notFoundUntil.set(cid, Date.now() + NOT_FOUND_COOLDOWN_MS);
+        if (!hadTransientError) {
+          setBoundedMap(notFoundUntil, cid, Date.now() + NOT_FOUND_COOLDOWN_MS);
+          if (knownHost) cidHostMap.delete(cid);
+        }
         return;
       }
 
-      cidHostMap.set(cid, hitHost);
+      setBoundedMap(cidHostMap, cid, hitHost);
       notFoundUntil.delete(cid);
 
       if (hitData.unchanged && prev) {
@@ -992,16 +1046,17 @@ export function createSshRemoteController({
       // If remote table was truncated/reset and delta count doesn't match, refetch from 0
       if (startIdx > 0 && merged.metaStat.cnt > 0 && merged.allGenRows.length !== merged.metaStat.cnt) {
         const fullRes = await queryRemoteHost(hitHost, cid, '', 0);
-        if (fullRes?.found && !fullRes.unchanged) {
-          merged = mergeRemoteSnapshot(null, fullRes);
+        if (!fullRes?.found || fullRes.unchanged) {
+          return;
         }
+        merged = mergeRemoteSnapshot(null, fullRes);
       }
 
       setSessionState(cid, merged);
     } catch {
       // Transient SSH failures are ignored and retried on the next poll window.
     } finally {
-      lastSyncAt.set(cid, Date.now());
+      setBoundedMap(lastSyncAt, cid, Date.now());
       inFlight.delete(cid);
     }
   }
@@ -1046,6 +1101,7 @@ export function createSshRemoteController({
   }
 
   function stop() {
+    stopGeneration += 1;
     for (const host of [...workers.keys()]) {
       closeWorker(host);
     }

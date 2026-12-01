@@ -120,6 +120,8 @@ function scheduleNextSync(overrideDelayMs = null) {
     if (daemonStopping) return;
     try {
       await cdpManager.sync();
+    } catch (err) {
+      console.error('[Antigravity Codex Daemon] sync error:', err?.message || err);
     } finally {
       scheduleNextSync();
     }
@@ -169,9 +171,6 @@ export async function startDaemon() {
     stopSyncLoop();
     cdpManager.closeAll();
   });
-  if (cliOpts.runOnce && promptSuggester && typeof promptSuggester.stop === 'function') {
-    process.on('exit', () => promptSuggester.stop({ terminateAll: true }));
-  }
   trimDaemonLogsIfNeeded(cliOpts.runOnce);
   bundleCtrl.rebuildBundleIfNeeded();
 

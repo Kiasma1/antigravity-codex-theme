@@ -6,6 +6,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { spawn, spawnSync } from 'node:child_process';
 import {
+  CDP_RELAUNCH_GUARD_FILE,
   NON_HOST_CMD_RE,
   isPidAlive,
   parsePosixEtimeSeconds,
@@ -13,9 +14,29 @@ import {
   stripUtf8Bom
 } from '../shared.mjs';
 
-export const CDP_RELAUNCH_GUARD_FILE = path.join(os.tmpdir(), 'ag-codex-cdp-relaunch-guard.json');
+export { CDP_RELAUNCH_GUARD_FILE };
 const MAC_LAUNCHER_BUNDLE_PREFIX = 'com.antigravity.codex-theme.launcher';
 const LINUX_DESKTOP_MARKER = '# X-Antigravity-Codex-Theme=1';
+
+function buildWin32LnkScanPsBlock() {
+  return [
+    `$lnkSpecs = if ($env:AG_WIN32_LNK_DIRS) {`,
+    `  @($env:AG_WIN32_LNK_DIRS -split ';' | Where-Object { $_ } | ForEach-Object { @{ dir = $_; depth = 2 } })`,
+    `} else { @(`,
+    `  @{ dir = [Environment]::GetFolderPath('Desktop'); depth = 0 },`,
+    `  @{ dir = [Environment]::GetFolderPath('CommonDesktopDirectory'); depth = 0 },`,
+    `  @{ dir = (Join-Path $env:APPDATA 'Microsoft\\Windows\\Start Menu\\Programs'); depth = 2 },`,
+    `  @{ dir = (Join-Path $env:ProgramData 'Microsoft\\Windows\\Start Menu\\Programs'); depth = 2 },`,
+    `  @{ dir = (Join-Path $env:APPDATA 'Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar'); depth = 0 }`,
+    `) }`,
+    `$lnkFiles = @()`,
+    `foreach ($spec in $lnkSpecs) {`,
+    `  $d = $spec.dir; if (-not $d -or -not (Test-Path -LiteralPath $d)) { continue }`,
+    `  if ($spec.depth -gt 0) { $lnkFiles += @(Get-ChildItem -LiteralPath $d -Filter '*.lnk' -File -Recurse -Depth $spec.depth -ErrorAction SilentlyContinue) }`,
+    `  else { $lnkFiles += @(Get-ChildItem -LiteralPath $d -Filter '*.lnk' -File -ErrorAction SilentlyContinue) }`,
+    `}`
+  ].join('\n');
+}
 
 export function readHostVersionAndProcesses(channel = 'auto') {
   const home = os.homedir();
@@ -98,24 +119,18 @@ export function readHostVersionAndProcesses(channel = 'auto') {
             path.join(localAppData, 'Programs', 'Antigravity - Insiders', 'Antigravity - Insiders.exe')
           ];
     const existingExe = exeCandidates.find((p) => fs.existsSync(p)) || '';
-    const psProbe = [
+    const psProcProbe = [
       `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8`,
       `$ErrorActionPreference = 'SilentlyContinue'`,
-      `$allowStable = $${allowStable ? 'true' : 'false'}`,
-      `$allowInsiders = $${allowInsiders ? 'true' : 'false'}`,
       `$now = [DateTime]::UtcNow`,
       `$ver = $null`,
       existingExe ? `$ver = (Get-Item -LiteralPath '${existingExe.replace(/'/g, "''")}').VersionInfo.ProductVersion` : '',
       `$procs = @(Get-CimInstance Win32_Process -Filter "Name = 'Antigravity.exe' OR Name = 'Antigravity - Insiders.exe'" | Where-Object { $_.CommandLine -notmatch '--type=|--crashpad|--utility-sub-type=|--import=|sidecar_sdk|--ms-enable-electron-run-as-node' } | ForEach-Object { $age = if ($_.CreationDate) { [Math]::Max(0, [int][Math]::Round(($now - ([DateTime]$_.CreationDate).ToUniversalTime()).TotalSeconds)) } else { 999999 }; @{ pid = [int]$_.ProcessId; name = [string]$_.Name; exe = [string]$_.ExecutablePath; cmd = [string]$_.CommandLine; elapsedSec = $age } })`,
-      `$lnkOk = $false`,
-      `$wsh = New-Object -ComObject WScript.Shell`,
-      `$lnkDirs = if ($env:AG_WIN32_LNK_DIRS) { $env:AG_WIN32_LNK_DIRS -split ';' } else { @([Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('CommonDesktopDirectory'), (Join-Path $env:APPDATA 'Microsoft\\Windows\\Start Menu\\Programs'), (Join-Path $env:ProgramData 'Microsoft\\Windows\\Start Menu\\Programs'), (Join-Path $env:APPDATA 'Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar')) }`,
-      `foreach ($d in $lnkDirs) { if ($d -and (Test-Path -LiteralPath $d)) { Get-ChildItem -LiteralPath $d -Filter '*.lnk' -Recurse -ErrorAction SilentlyContinue | ForEach-Object { try { $s = $wsh.CreateShortcut($_.FullName); $leaf = [IO.Path]::GetFileName([string]$s.TargetPath); $matchTarget = (($leaf -ieq 'Antigravity.exe' -and $allowStable) -or ($leaf -ieq 'Antigravity - Insiders.exe' -and $allowInsiders)); if ($matchTarget -and ($s.Arguments -match '--remote-debugging-port')) { $lnkOk = $true } } catch {} } } }`,
-      `@{ appVersion = $ver; launcherInstalled = $lnkOk; procs = $procs } | ConvertTo-Json -Compress -Depth 4`
+      `@{ appVersion = $ver; procs = $procs } | ConvertTo-Json -Compress -Depth 4`
     ]
       .filter(Boolean)
       .join('\n');
-    const r = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', psProbe], {
+    const r = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', psProcProbe], {
       windowsHide: true,
       encoding: 'utf8',
       timeout: 6000
@@ -124,7 +139,6 @@ export function readHostVersionAndProcesses(channel = 'auto') {
       try {
         const info = JSON.parse(stripUtf8Bom(r.stdout.trim()));
         if (info.appVersion) appVersion = String(info.appVersion).trim();
-        launcherInstalled = Boolean(info.launcherInstalled);
         const rawProcs = Array.isArray(info.procs) ? info.procs : info.procs ? [info.procs] : [];
         runningProcesses = rawProcs
           .map((p) => {
@@ -146,10 +160,40 @@ export function readHostVersionAndProcesses(channel = 'auto') {
           );
       } catch {}
     }
+
+    const psLnkProbe = [
+      `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8`,
+      `$ErrorActionPreference = 'SilentlyContinue'`,
+      `$allowStable = $${allowStable ? 'true' : 'false'}`,
+      `$allowInsiders = $${allowInsiders ? 'true' : 'false'}`,
+      `$lnkOk = $false`,
+      `$wsh = New-Object -ComObject WScript.Shell`,
+      buildWin32LnkScanPsBlock(),
+      `foreach ($f in $lnkFiles) { try { $s = $wsh.CreateShortcut($f.FullName); $leaf = [IO.Path]::GetFileName([string]$s.TargetPath); $matchTarget = (($leaf -ieq 'Antigravity.exe' -and $allowStable) -or ($leaf -ieq 'Antigravity - Insiders.exe' -and $allowInsiders)); if ($matchTarget -and ($s.Arguments -match '--remote-debugging-port')) { $lnkOk = $true; break } } catch {} }`,
+      `@{ launcherInstalled = $lnkOk } | ConvertTo-Json -Compress`
+    ].join('\n');
+    const lr = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', psLnkProbe], {
+      windowsHide: true,
+      encoding: 'utf8',
+      timeout: 5000
+    });
+    if (lr.status === 0 && lr.stdout && lr.stdout.trim()) {
+      try {
+        const lInfo = JSON.parse(stripUtf8Bom(lr.stdout.trim()));
+        launcherInstalled = Boolean(lInfo.launcherInstalled);
+      } catch {}
+    }
   } else {
-    const desktopOverride = path.join(home, '.local', 'share', 'applications', 'antigravity.desktop');
-    launcherInstalled =
-      fs.existsSync(desktopOverride) && fs.readFileSync(desktopOverride, 'utf8').includes('--remote-debugging-port');
+    const desktopNames =
+      channel === 'insiders'
+        ? ['antigravity-insiders.desktop']
+        : channel === 'stable'
+        ? ['antigravity.desktop']
+        : ['antigravity.desktop', 'antigravity-insiders.desktop'];
+    launcherInstalled = desktopNames.some((n) => {
+      const p = path.join(home, '.local', 'share', 'applications', n);
+      return fs.existsSync(p) && fs.readFileSync(p, 'utf8').includes('--remote-debugging-port');
+    });
     const pkgCandidates = ['/usr/share/antigravity/resources/app/package.json', '/opt/Antigravity/resources/app/package.json'];
     for (const pkgPath of pkgCandidates) {
       if (fs.existsSync(pkgPath)) {
@@ -316,31 +360,22 @@ export function ensureCdpLaunchers(channel = 'auto', options = {}) {
       `$allowStable = $${allowStable ? 'true' : 'false'}`,
       `$allowInsiders = $${allowInsiders ? 'true' : 'false'}`,
       `$wsh = New-Object -ComObject WScript.Shell`,
-      `$rawDirs = if ($env:AG_WIN32_LNK_DIRS) { $env:AG_WIN32_LNK_DIRS -split ';' } else { @(`,
-      `  [Environment]::GetFolderPath('Desktop'),`,
-      `  [Environment]::GetFolderPath('CommonDesktopDirectory'),`,
-      `  (Join-Path $env:APPDATA 'Microsoft\\Windows\\Start Menu\\Programs'),`,
-      `  (Join-Path $env:ProgramData 'Microsoft\\Windows\\Start Menu\\Programs'),`,
-      `  (Join-Path $env:APPDATA 'Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar')`,
-      `) }`,
-      `$dirs = @($rawDirs | Where-Object { $_ -and (Test-Path -LiteralPath $_) })`,
+      buildWin32LnkScanPsBlock(),
       `$patched = @(); $already = @(); $skipped = @()`,
-      `foreach ($d in $dirs) {`,
-      `  Get-ChildItem -LiteralPath $d -Filter '*.lnk' -Recurse -ErrorAction SilentlyContinue | ForEach-Object {`,
-      `    $lnkPath = $_.FullName`,
-      `    try {`,
-      `      $sc = $wsh.CreateShortcut($lnkPath)`,
-      `      $leaf = [IO.Path]::GetFileName([string]$sc.TargetPath)`,
-      `      $isStable = ($leaf -ieq 'Antigravity.exe')`,
-      `      $isIns = ($leaf -ieq 'Antigravity - Insiders.exe')`,
-      `      if ((-not $isStable -or -not $allowStable) -and (-not $isIns -or -not $allowInsiders)) { return }`,
-      `      $argsStr = [string]$sc.Arguments`,
-      `      if ($argsStr -match '--remote-debugging-port') { $already += $lnkPath; return }`,
-      `      $sc.Arguments = if ($argsStr.Trim()) { "$($argsStr.Trim()) --remote-debugging-port=0" } else { '--remote-debugging-port=0' }`,
-      `      $sc.Save()`,
-      `      $patched += $lnkPath`,
-      `    } catch { $skipped += $lnkPath }`,
-      `  }`,
+      `foreach ($f in $lnkFiles) {`,
+      `  $lnkPath = $f.FullName`,
+      `  try {`,
+      `    $sc = $wsh.CreateShortcut($lnkPath)`,
+      `    $leaf = [IO.Path]::GetFileName([string]$sc.TargetPath)`,
+      `    $isStable = ($leaf -ieq 'Antigravity.exe')`,
+      `    $isIns = ($leaf -ieq 'Antigravity - Insiders.exe')`,
+      `    if ((-not $isStable -or -not $allowStable) -and (-not $isIns -or -not $allowInsiders)) { continue }`,
+      `    $argsStr = [string]$sc.Arguments`,
+      `    if ($argsStr -match '--remote-debugging-port') { $already += $lnkPath; continue }`,
+      `    $sc.Arguments = if ($argsStr.Trim()) { "$($argsStr.Trim()) --remote-debugging-port=0" } else { '--remote-debugging-port=0' }`,
+      `    $sc.Save()`,
+      `    $patched += $lnkPath`,
+      `  } catch { $skipped += $lnkPath }`,
       `}`,
       `@{ patched = $patched; already = $already; skipped = $skipped } | ConvertTo-Json -Compress -Depth 3`
     ].join('\n');
@@ -430,26 +465,17 @@ export function removeCdpLaunchers() {
       `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8`,
       `$ErrorActionPreference = 'SilentlyContinue'`,
       `$wsh = New-Object -ComObject WScript.Shell`,
-      `$rawDirs = if ($env:AG_WIN32_LNK_DIRS) { $env:AG_WIN32_LNK_DIRS -split ';' } else { @(`,
-      `  [Environment]::GetFolderPath('Desktop'),`,
-      `  [Environment]::GetFolderPath('CommonDesktopDirectory'),`,
-      `  (Join-Path $env:APPDATA 'Microsoft\\Windows\\Start Menu\\Programs'),`,
-      `  (Join-Path $env:ProgramData 'Microsoft\\Windows\\Start Menu\\Programs'),`,
-      `  (Join-Path $env:APPDATA 'Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar')`,
-      `) }`,
-      `$dirs = @($rawDirs | Where-Object { $_ -and (Test-Path -LiteralPath $_) })`,
-      `foreach ($d in $dirs) {`,
-      `  Get-ChildItem -LiteralPath $d -Filter '*.lnk' -Recurse -ErrorAction SilentlyContinue | ForEach-Object {`,
-      `    try {`,
-      `      $sc = $wsh.CreateShortcut($_.FullName)`,
-      `      $leaf = [IO.Path]::GetFileName([string]$sc.TargetPath)`,
-      `      if (($leaf -ieq 'Antigravity.exe') -or ($leaf -ieq 'Antigravity - Insiders.exe')) {`,
-      `        $orig = [string]$sc.Arguments`,
-      `        $clean = ($orig -replace '(^|\\s)--remote-debugging-port(=\\d+)?(\\s|$)', ' ').Trim()`,
-      `        if ($clean -ne $orig.Trim()) { $sc.Arguments = $clean; $sc.Save() }`,
-      `      }`,
-      `    } catch {}`,
-      `  }`,
+      buildWin32LnkScanPsBlock(),
+      `foreach ($f in $lnkFiles) {`,
+      `  try {`,
+      `    $sc = $wsh.CreateShortcut($f.FullName)`,
+      `    $leaf = [IO.Path]::GetFileName([string]$sc.TargetPath)`,
+      `    if (($leaf -ieq 'Antigravity.exe') -or ($leaf -ieq 'Antigravity - Insiders.exe')) {`,
+      `      $orig = [string]$sc.Arguments`,
+      `      $clean = ($orig -replace '(^|\\s)--remote-debugging-port(=\\d+)?(\\s|$)', ' ').Trim()`,
+      `      if ($clean -ne $orig.Trim()) { $sc.Arguments = $clean; $sc.Save() }`,
+      `    }`,
+      `  } catch {}`,
       `}`
     ].join('\n');
     spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', psClean], {
@@ -585,16 +611,26 @@ export async function relaunchAntigravityWithCdp({
       const exePath = cands.find((p) => fs.existsSync(p)) || '';
       launchTarget = { channel: channel === 'insiders' ? 'insiders' : 'stable', appPath: '', exePath };
     } else {
-      const exePath = ['/usr/bin/antigravity', '/usr/local/bin/antigravity', '/opt/Antigravity/antigravity'].find((p) =>
-        fs.existsSync(p)
-      );
-      launchTarget = { channel: 'stable', appPath: '', exePath: exePath || 'antigravity' };
+      const isInsiders = channel === 'insiders';
+      const linuxCands = isInsiders
+        ? ['/usr/bin/antigravity-insiders', '/usr/local/bin/antigravity-insiders', '/opt/Antigravity - Insiders/antigravity-insiders']
+        : ['/usr/bin/antigravity', '/usr/local/bin/antigravity', '/opt/Antigravity/antigravity'];
+      const exePath = linuxCands.find((p) => fs.existsSync(p));
+      launchTarget = {
+        channel: isInsiders ? 'insiders' : 'stable',
+        appPath: '',
+        exePath: exePath || (isInsiders ? 'antigravity-insiders' : 'antigravity')
+      };
     }
   }
 
   for (const p of procsToStop) {
     if (process.platform === 'darwin' && p.appPath) {
-      spawnSync('osascript', ['-e', `tell application "${p.appPath}" to quit`], { stdio: 'ignore', timeout: 3000 });
+      spawnSync(
+        'osascript',
+        ['-e', 'on run argv', '-e', 'tell application (item 1 of argv) to quit', '-e', 'end run', '--', p.appPath],
+        { stdio: 'ignore', timeout: 3000 }
+      );
       for (let i = 0; i < 25 && isPidAlive(p.pid); i++) sleepSync(100);
     } else if (process.platform === 'win32') {
       const stopPs = `$gp = Get-Process -Id ${p.pid} -ErrorAction SilentlyContinue; if ($gp) { [void]$gp.CloseMainWindow(); if (-not $gp.WaitForExit(1800)) { Stop-Process -Id ${p.pid} -Force -ErrorAction SilentlyContinue } }`;

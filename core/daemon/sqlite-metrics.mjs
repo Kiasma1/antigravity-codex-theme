@@ -13,7 +13,6 @@ import {
 } from './protobuf.mjs';
 import { readRecentLsRetryInfo } from './ls-log.mjs';
 import {
-  fmtTok,
   formatContextLimitLabel,
   buildInlineTelemetryHtml,
   buildMetricsTooltipHtml,
@@ -37,6 +36,7 @@ export function createMetricsReader({ getDatabaseSync, getConfig }) {
   const metricsCache = new Map();
   const incrementalMetricsMap = new Map();
   const MAX_METRICS_CACHE_SIZE = 30;
+  let lastErrorLogAt = 0;
 
   function setMetricsCache(dbPath, entry) {
     if (metricsCache.has(dbPath)) metricsCache.delete(dbPath);
@@ -164,41 +164,60 @@ export function createMetricsReader({ getDatabaseSync, getConfig }) {
       if (inc) {
         const startIdx = inc.maxIdx;
         const deltaRows = db.prepare('SELECT idx, data FROM gen_metadata WHERE idx >= ? ORDER BY idx ASC').all(startIdx);
-        while (inc.items.length > 0 && inc.items[inc.items.length - 1].idx >= startIdx) {
-          const popped = inc.items.pop();
-          inc.totalIn -= popped.inTok;
-          inc.totalCacheWrite -= popped.cacheWrite;
-          inc.totalCache -= popped.cacheRead;
-          inc.totalOut -= popped.outTok;
-          inc.totalThink -= popped.thinkTok;
-          inc.totalResp -= popped.respTok;
+        const nextItems = inc.items.slice();
+        const nextValidItems = inc.validItems.slice();
+        let nextTotalIn = inc.totalIn;
+        let nextTotalCacheWrite = inc.totalCacheWrite;
+        let nextTotalCache = inc.totalCache;
+        let nextTotalOut = inc.totalOut;
+        let nextTotalThink = inc.totalThink;
+        let nextTotalResp = inc.totalResp;
+        while (nextItems.length > 0 && nextItems[nextItems.length - 1].idx >= startIdx) {
+          const popped = nextItems.pop();
+          nextTotalIn -= popped.inTok;
+          nextTotalCacheWrite -= popped.cacheWrite;
+          nextTotalCache -= popped.cacheRead;
+          nextTotalOut -= popped.outTok;
+          nextTotalThink -= popped.thinkTok;
+          nextTotalResp -= popped.respTok;
         }
-        while (inc.validItems.length > 0 && inc.validItems[inc.validItems.length - 1].idx >= startIdx) {
-          inc.validItems.pop();
+        while (nextValidItems.length > 0 && nextValidItems[nextValidItems.length - 1].idx >= startIdx) {
+          nextValidItems.pop();
         }
-        if (inc.items.length + deltaRows.length === rowCount) {
+        if (nextItems.length + deltaRows.length === rowCount) {
           for (let i = 0; i < deltaRows.length; i++) {
             const p = parseGenMetadataRow(deltaRows[i]);
-            inc.items.push(p);
-            inc.totalIn += p.inTok;
-            inc.totalCacheWrite += p.cacheWrite;
-            inc.totalCache += p.cacheRead;
-            inc.totalOut += p.outTok;
-            inc.totalThink += p.thinkTok;
-            inc.totalResp += p.respTok;
+            nextItems.push(p);
+            nextTotalIn += p.inTok;
+            nextTotalCacheWrite += p.cacheWrite;
+            nextTotalCache += p.cacheRead;
+            nextTotalOut += p.outTok;
+            nextTotalThink += p.thinkTok;
+            nextTotalResp += p.respTok;
             if (p.ctx > 0 || p.outTok > 0) {
-              inc.validItems.push(p);
+              nextValidItems.push(p);
             }
           }
-          inc.rowCount = rowCount;
-          inc.maxIdx = maxIdx;
-          inc.userStepsCount = userStepsCount;
-          inc.lastUserStepIdx = lastUserStepIdx;
-          inc.lastUserStepSig = lastUserStepSig;
-          inc.totalStepsCount = totalStepsCount;
-          inc.maxStepIdxAll = maxStepIdxAll;
-          inc.lastCheckpointIdx = lastCheckpointIdx;
-          inc.lastGenSig = lastGenSig;
+          inc = {
+            items: nextItems,
+            validItems: nextValidItems,
+            totalIn: nextTotalIn,
+            totalCacheWrite: nextTotalCacheWrite,
+            totalCache: nextTotalCache,
+            totalOut: nextTotalOut,
+            totalThink: nextTotalThink,
+            totalResp: nextTotalResp,
+            rowCount,
+            maxIdx,
+            userStepsCount,
+            lastUserStepIdx,
+            lastUserStepSig,
+            totalStepsCount,
+            maxStepIdxAll,
+            lastCheckpointIdx,
+            lastGenSig
+          };
+          setIncrementalMetrics(dbPath, inc);
         } else {
           inc = null;
         }
@@ -546,7 +565,14 @@ export function createMetricsReader({ getDatabaseSync, getConfig }) {
       };
       setMetricsCache(dbPath, { sig, payload });
       return payload;
-    } catch {
+    } catch (err) {
+      incrementalMetricsMap.delete(dbPath);
+      const errMsg = String(err?.message || err || '');
+      const isLockErr = /SQLITE_BUSY|SQLITE_LOCKED|database is locked/i.test(errMsg);
+      if (!isLockErr && Date.now() - lastErrorLogAt > 60000) {
+        lastErrorLogAt = Date.now();
+        console.error(`[sqlite-metrics] parse error (${cascadeId}):`, errMsg);
+      }
       return {
         cid: cascadeId,
         cascadeId,

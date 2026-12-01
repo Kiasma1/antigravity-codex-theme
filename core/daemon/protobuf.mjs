@@ -4,6 +4,7 @@
 export function parseProto(buf) {
   let i = 0;
   const out = new Map();
+  if (!buf || !buf.length) return out;
   while (i < buf.length) {
     let tag = 0;
     let shift = 0;

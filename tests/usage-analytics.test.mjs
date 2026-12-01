@@ -19,7 +19,7 @@ const label = 'Gemini 4 Neon (Extra High)';
 
 function tempDir(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-usage-analytics-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   return dir;
 }
 
@@ -198,7 +198,7 @@ test('cache survives restart, skips unchanged and empty DBs, reparses WAL change
     }
   }
   const writer = new DatabaseSync(dbFile);
-  t.after(() => writer.close());
+  t.after(() => { try { writer.close(); } catch {} });
   writer.exec('PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0');
   writer.exec('UPDATE gen_metadata SET data = data WHERE idx = 0');
   writer.prepare('INSERT INTO gen_metadata VALUES (-1, ?)').run(Buffer.alloc(0));
@@ -232,6 +232,7 @@ test('cache survives restart, skips unchanged and empty DBs, reparses WAL change
   fs.unlinkSync(path.join(dir, id(2) + '.db'));
   assert.equal((await query(restart)).scanStats.totalDbs, 1);
   assert.ok(!fs.readFileSync(cache, 'utf8').includes(id(2)));
+  writer.close();
 });
 
 test('step-only chats contribute daily activity without inventing generation usage', async t => {

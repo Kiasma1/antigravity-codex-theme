@@ -76,11 +76,9 @@
         const cleaned = cleanModelLabel(dataModelLabel);
         if (cleaned) return cleaned;
       }
-      const fk = Object.keys(el).find(
-        (k) => k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$')
-      );
-      if (fk && el[fk]) {
-        let f = el[fk];
+      const fiber = typeof getReactFiber === 'function' ? getReactFiber(el) : null;
+      if (fiber) {
+        let f = fiber;
         for (let i = 0; i < 6 && f; i++, f = f.return) {
           const al = f.memoizedProps && f.memoizedProps['aria-label'];
           if (typeof al === 'string' && /^(?:Select model|Model(?:\s+selector)?)(?:,\s*current)?:/i.test(al)) {
@@ -121,10 +119,7 @@
 
       let aspState = null;
       if (box && !isSideDraft) {
-        const fk = Object.keys(box).find(
-          (k) => k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$')
-        );
-        let cur = fk ? box[fk] : null;
+        let cur = typeof getReactFiber === 'function' ? getReactFiber(box) : null;
         for (let i = 0; i < 36 && cur; i++, cur = cur.return) {
           const val = cur.memoizedProps && cur.memoizedProps.value;
           const asp =

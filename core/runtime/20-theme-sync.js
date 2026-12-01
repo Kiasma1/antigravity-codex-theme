@@ -98,12 +98,19 @@
     } catch (e) {}
   }
 
-  window.__ag_sync_preset_fn = syncThemePreset;
-  window.__ag_set_host_theme_mode = function (mode) {
+  const setHostThemeMode = function (mode) {
     if (mode !== 'dark' && mode !== 'light') return;
     window.__ag_host_theme_mode = mode;
     syncThemePreset();
   };
+  window.__ag_sync_preset_fn = syncThemePreset;
+  window.__ag_set_host_theme_mode = setHostThemeMode;
+  if (Array.isArray(window.__ag_cleanup_fns)) {
+    window.__ag_cleanup_fns.push(() => {
+      if (window.__ag_sync_preset_fn === syncThemePreset) window.__ag_sync_preset_fn = null;
+      if (window.__ag_set_host_theme_mode === setHostThemeMode) window.__ag_set_host_theme_mode = null;
+    });
+  }
 
   if (MODULES.theme !== false) {
     if (DEFAULT_PRESET && window.__ag_last_boot_preset !== DEFAULT_PRESET) {

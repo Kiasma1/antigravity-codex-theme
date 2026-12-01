@@ -7,6 +7,8 @@ import os from 'node:os';
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
+  DAEMON_EXTRA_PATTERNS,
+  DAEMON_PID_PREFIXES,
   isAllowedOrigin as sharedIsAllowedOrigin,
   readPortFromFile,
   fetchTargetsFromPort,
@@ -20,8 +22,8 @@ import { ROOT_DIR, scanUserInstalledFonts } from './paths.mjs';
 import { createCdpRelaunchController } from './cdp-relaunch.mjs';
 
 export const ALLOWED_EXTERNAL_LINKS = Object.freeze({
-  github: 'https://github.com/nkjDSLcvanv/antigravity-codex-theme',
-  feedback: 'https://x.com/shehxuhxjx66088/status/2126138218185965569?a=GTzmV7FcYi2Wj97aJ1U&s=20'
+  github: 'https://github.com/Kiasma1/antigravity-codex-theme',
+  feedback: 'https://github.com/Kiasma1/antigravity-codex-theme/issues'
 });
 
 export function openAllowlistedExternalLink(key, { execFileFn = execFile, platform = process.platform } = {}) {
@@ -54,6 +56,7 @@ let createSshRemoteController = () => ({
 let checkForUpdates = async () => ({ ok: false, status: 'error', error: 'updater unavailable' });
 let applyPluginUpdate = async () => ({ ok: false, applied: false, error: 'updater unavailable' });
 let updateApplyInFlight = false;
+let lastVerifiedUpdateRef = 'main';
 if (fs.existsSync(path.join(__bridgeDir, 'ls-log.mjs'))) {
   try {
     const lsMod = await import('./ls-log.mjs');
@@ -184,9 +187,6 @@ export function shouldTriggerImmediateTargetDiscovery(msg, attachedTargetIds = n
   return false;
 }
 
-const DAEMON_EXTRA_PATTERNS = ['theme-patch', 'antigravity-font-daemon.mjs', 'antigravity-codex-daemon.mjs'];
-const DAEMON_PID_PREFIXES = ['ag-theme-daemon-', 'ag-codex-daemon-'];
-
 export function acquireDaemonPidLock(cliChannel = null, runOnce = false, onShutdown = null, options = {}) {
   const {
     platform = process.platform,
@@ -231,17 +231,20 @@ export function acquireDaemonPidLock(cliChannel = null, runOnce = false, onShutd
           if (!matchesTargetFile) continue;
           const candidatePath = path.join(dir, f);
           const oldPid = parseInt(fs.readFileSync(candidatePath, 'utf8').trim(), 10);
-          if (
-            Number.isInteger(oldPid) &&
-            oldPid > 0 &&
-            oldPid !== selfPid &&
-            isConfirmedDaemonPidImpl(oldPid, DAEMON_EXTRA_PATTERNS, {
-              platform,
-              excludePids: [selfPid],
-              isAliveImpl: isPidAliveImpl
-            })
-          ) {
-            oldPids.add(oldPid);
+          if (Number.isInteger(oldPid) && oldPid > 0 && oldPid !== selfPid) {
+            if (!isPidAliveImpl(oldPid)) {
+              try {
+                fs.unlinkSync(candidatePath);
+              } catch {}
+            } else if (
+              isConfirmedDaemonPidImpl(oldPid, DAEMON_EXTRA_PATTERNS, {
+                platform,
+                excludePids: [selfPid],
+                isAliveImpl: isPidAliveImpl
+              })
+            ) {
+              oldPids.add(oldPid);
+            }
           }
         }
       } catch {}
@@ -526,14 +529,25 @@ export function createCdpManager({
           resolveAttach(ok);
         }
       };
-      const attachTimeout = setTimeout(() => finishAttach(false), 3000);
+      let ws = null;
+      const attachTimeout = setTimeout(() => {
+        if (ws && attachedTargets.get(target.id)?.ws === ws) {
+          attachedTargets.delete(target.id);
+          targetThemeModes.delete(target.id);
+        }
+        try {
+          if (ws) ws.close();
+        } catch {}
+        finishAttach(false);
+      }, 3000);
 
       try {
-        const ws = new WebSocket(wsUrl);
+        ws = new WebSocket(wsUrl);
         let msgId = 1;
         let activeCascadeIds = [];
         const pushedSessions = new Map();
         let evalScriptId = null;
+        let newDocQueue = Promise.resolve();
         let hostConfirmed = isSwarmIframe;
         let currentTargetUrl = target.url || '';
         const pendingCallbacks = new Map();
@@ -575,8 +589,43 @@ export function createCdpManager({
               clearTimeout(timer);
               resolve(msg);
             });
-            ws.send(JSON.stringify({ id, method, params }));
+            try {
+              ws.send(JSON.stringify({ id, method, params }));
+            } catch {
+              clearTimeout(timer);
+              pendingCallbacks.delete(id);
+              resolve(null);
+            }
           });
+
+        const invokePageCallback = async (fnName, reqId, payloadObj) => {
+          if (ws.readyState !== WebSocket.OPEN) return;
+          const safeReqId = JSON.stringify(String(reqId || ''))
+            .replace(/\u2028/g, '\\u2028')
+            .replace(/\u2029/g, '\\u2029');
+          const safePayload = JSON.stringify(payloadObj)
+            .replace(/\u2028/g, '\\u2028')
+            .replace(/\u2029/g, '\\u2029');
+          try {
+            await send('Runtime.evaluate', {
+              expression: `if (typeof window.${fnName} === 'function') { window.${fnName}(${safeReqId}, ${safePayload}); }`,
+              returnByValue: false
+            });
+          } catch {}
+        };
+
+        const buildSettingsConfigSnapshot = (cfg) => ({
+          enabled: cfg.enabled,
+          telemetryLayout: cfg.telemetryLayout,
+          telemetryCacheMode: cfg.telemetryCacheMode,
+          quotaStyle: cfg.quotaStyle,
+          quotaOtherStyle: cfg.quotaOtherStyle,
+          activityView: cfg.activityView,
+          fonts: Object.assign({ mode: 'global', global: '', ui: '', chat: '', code: '' }, cfg.fonts || {}),
+          promptSuggestionModel: cfg.promptSuggestionModel,
+          sshHosts: Array.isArray(cfg.sshHosts) ? cfg.sshHosts : [],
+          modules: Object.assign({}, cfg.modules)
+        });
 
         const buildEffectiveScript = () => {
           const { cachedInjectScript } = bundleCtrl.getState();
@@ -609,19 +658,24 @@ export function createCdpManager({
           return { isHost: probe?.result?.result?.value === true, timedOut: false };
         };
 
-        const updateNewDocScript = async () => {
-          if (!hostConfirmed) return;
-          const { activeConfig } = bundleCtrl.getState();
-          if (evalScriptId) {
-            await send('Page.removeScriptToEvaluateOnNewDocument', { identifier: evalScriptId });
-            evalScriptId = null;
-          }
-          if (activeConfig.enabled) {
-            const addRes = await send('Page.addScriptToEvaluateOnNewDocument', { source: buildEffectiveScript() });
-            if (addRes?.result?.identifier) {
-              evalScriptId = addRes.result.identifier;
+        const updateNewDocScript = () => {
+          const run = async () => {
+            if (!hostConfirmed || ws.readyState !== WebSocket.OPEN) return;
+            const { activeConfig } = bundleCtrl.getState();
+            if (evalScriptId) {
+              const prevId = evalScriptId;
+              evalScriptId = null;
+              await send('Page.removeScriptToEvaluateOnNewDocument', { identifier: prevId });
             }
-          }
+            if (activeConfig.enabled) {
+              const addRes = await send('Page.addScriptToEvaluateOnNewDocument', { source: buildEffectiveScript() });
+              if (addRes?.result?.identifier) {
+                evalScriptId = addRes.result.identifier;
+              }
+            }
+          };
+          newDocQueue = newDocQueue.then(run, run);
+          return newDocQueue;
         };
 
         const inject = async () => {
@@ -776,69 +830,77 @@ export function createCdpManager({
         let navDebounceTimer = null;
 
         ws.addEventListener('open', async () => {
-          await send('Page.enable');
-          await send('Runtime.enable');
+          try {
+            await send('Page.enable');
+            await send('Runtime.enable');
 
-          const { isHost, timedOut } = await verifyHostTarget();
-          if (!isHost) {
-            const origin = getTargetOriginKey(currentTargetUrl);
-            skippedNonHostTargets.set(
-              target.id,
-              getNextSkippedTargetEntry(skippedNonHostTargets.get(target.id), {
-                origin,
-                nowMs: Date.now(),
-                timedOut
-              })
+            const { isHost, timedOut } = await verifyHostTarget();
+            if (!isHost) {
+              const origin = getTargetOriginKey(currentTargetUrl);
+              skippedNonHostTargets.set(
+                target.id,
+                getNextSkippedTargetEntry(skippedNonHostTargets.get(target.id), {
+                  origin,
+                  nowMs: Date.now(),
+                  timedOut
+                })
+              );
+              try {
+                ws.close();
+              } catch {}
+              clearTimeout(attachTimeout);
+              finishAttach(false);
+              return;
+            }
+            skippedNonHostTargets.delete(target.id);
+            hostConfirmed = true;
+            const entryRef = attachedTargets.get(target.id);
+            if (entryRef && entryRef.ws === ws) entryRef.hostConfirmed = true;
+            hadAttachedTarget = true;
+            fastWatchUntilMs = 0;
+            if (!isSwarmIframe && typeof cdpRelaunchCtrl.markCdpAttached === 'function') {
+              cdpRelaunchCtrl.markCdpAttached(endpoint.channel);
+            }
+
+            console.log(
+              `[Daemon] Attached ${isSwarmIframe ? 'swarm iframe' : 'target'}: ${target.id} (${target.title || 'Untitled'}) [${endpoint.channel}]`
             );
+            if (!isSwarmIframe) {
+              await send('Target.setDiscoverTargets', { discover: true }).catch(() => {});
+              await send('Runtime.addBinding', { name: '__agRequestMetrics' });
+              await send('Runtime.addBinding', { name: '__agSyncHostThemeMode' });
+              await send('Runtime.addBinding', { name: '__agRequestPromptSuggestion' });
+              await send('Runtime.addBinding', { name: '__agRequestActivityPreviews' });
+              await send('Runtime.addBinding', { name: '__agRequestUsageAnalytics' });
+              await send('Runtime.addBinding', { name: '__agGetSettingsState' });
+              await send('Runtime.addBinding', { name: '__agUpdateSettings' });
+              await send('Runtime.addBinding', { name: '__agOpenExternalUrl' });
+              await send('Runtime.addBinding', { name: '__agCheckPluginUpdate' });
+              await send('Runtime.addBinding', { name: '__agApplyPluginUpdate' });
+            }
+            await updateNewDocScript();
+            const ok = await inject();
+            if (!isSwarmIframe) {
+              const modeRes = await send('Runtime.evaluate', {
+                expression: `document.documentElement ? (document.documentElement.getAttribute('data-ag-theme-mode') || '') : ''`,
+                returnByValue: true
+              });
+              const resolvedMode = String(modeRes?.result?.result?.value || '').trim();
+              if (resolvedMode === 'dark' || resolvedMode === 'light') {
+                targetThemeModes.set(target.id, resolvedMode);
+              }
+            }
+            await syncMetricsForSession(true);
+            initialAttachDone = true;
+            clearTimeout(attachTimeout);
+            finishAttach(ok);
+          } catch {
+            clearTimeout(attachTimeout);
             try {
               ws.close();
             } catch {}
-            clearTimeout(attachTimeout);
             finishAttach(false);
-            return;
           }
-          skippedNonHostTargets.delete(target.id);
-          hostConfirmed = true;
-          const entryRef = attachedTargets.get(target.id);
-          if (entryRef) entryRef.hostConfirmed = true;
-          hadAttachedTarget = true;
-          fastWatchUntilMs = 0;
-          if (!isSwarmIframe && typeof cdpRelaunchCtrl.markCdpAttached === 'function') {
-            cdpRelaunchCtrl.markCdpAttached(endpoint.channel);
-          }
-
-          console.log(
-            `[Daemon] Attached ${isSwarmIframe ? 'swarm iframe' : 'target'}: ${target.id} (${target.title || 'Untitled'}) [${endpoint.channel}]`
-          );
-          if (!isSwarmIframe) {
-            await send('Target.setDiscoverTargets', { discover: true }).catch(() => {});
-            await send('Runtime.addBinding', { name: '__agRequestMetrics' });
-            await send('Runtime.addBinding', { name: '__agSyncHostThemeMode' });
-            await send('Runtime.addBinding', { name: '__agRequestPromptSuggestion' });
-            await send('Runtime.addBinding', { name: '__agRequestActivityPreviews' });
-            await send('Runtime.addBinding', { name: '__agRequestUsageAnalytics' });
-            await send('Runtime.addBinding', { name: '__agGetSettingsState' });
-            await send('Runtime.addBinding', { name: '__agUpdateSettings' });
-            await send('Runtime.addBinding', { name: '__agOpenExternalUrl' });
-            await send('Runtime.addBinding', { name: '__agCheckPluginUpdate' });
-            await send('Runtime.addBinding', { name: '__agApplyPluginUpdate' });
-          }
-          await updateNewDocScript();
-          const ok = await inject();
-          if (!isSwarmIframe) {
-            const modeRes = await send('Runtime.evaluate', {
-              expression: `document.documentElement ? (document.documentElement.getAttribute('data-ag-theme-mode') || '') : ''`,
-              returnByValue: true
-            });
-            const resolvedMode = String(modeRes?.result?.result?.value || '').trim();
-            if (resolvedMode === 'dark' || resolvedMode === 'light') {
-              targetThemeModes.set(target.id, resolvedMode);
-            }
-          }
-          await syncMetricsForSession(true);
-          initialAttachDone = true;
-          clearTimeout(attachTimeout);
-          finishAttach(ok);
         });
 
         ws.addEventListener('message', (event) => {
@@ -863,7 +925,7 @@ export function createCdpManager({
                   const prev = pushedSessions.get(cid);
                   if (prev) pushedSessions.set(cid, { hash: '', pendingActive: prev.pendingActive });
                 }
-                syncMetricsForSession(true);
+                syncMetricsForSession(true).catch(() => {});
               }
               return;
             }
@@ -873,7 +935,7 @@ export function createCdpManager({
                 const prevMode = targetThemeModes.get(target.id);
                 targetThemeModes.set(target.id, nextMode);
                 if (prevMode !== nextMode) {
-                  relayThemeModeToChildIframes(target.id, endpoint.channel, nextMode);
+                  relayThemeModeToChildIframes(target.id, endpoint.channel, nextMode).catch(() => {});
                 }
               }
               return;
@@ -885,18 +947,7 @@ export function createCdpManager({
                 req = msg.params.payload ? JSON.parse(String(msg.params.payload)) : {};
               } catch {}
               const reqId = String(req?.reqId || '');
-              const replyPromptSuggestion = async (outObj) => {
-                if (ws.readyState !== WebSocket.OPEN) return;
-                const payloadJson = JSON.stringify(outObj)
-                  .replace(/\u2028/g, '\\u2028')
-                  .replace(/\u2029/g, '\\u2029');
-                try {
-                  await send('Runtime.evaluate', {
-                    expression: `if (typeof window.__ag_on_prompt_suggestion === 'function') { window.__ag_on_prompt_suggestion(${JSON.stringify(reqId)}, ${payloadJson}); }`,
-                    returnByValue: false
-                  });
-                } catch {}
-              };
+              const replyPromptSuggestion = (outObj) => invokePageCallback('__ag_on_prompt_suggestion', reqId, outObj);
               const { activeConfig } = bundleCtrl.getState();
               if (!promptSuggester || !activeConfig.enabled || !activeConfig.modules.promptSuggestions) {
                 if (reqId) {
@@ -954,18 +1005,7 @@ export function createCdpManager({
                 req = msg.params.payload ? JSON.parse(String(msg.params.payload)) : {};
               } catch {}
               const reqId = String(req?.reqId || '');
-              const replyActivityPreviews = async (outObj) => {
-                if (ws.readyState !== WebSocket.OPEN) return;
-                const payloadJson = JSON.stringify(outObj)
-                  .replace(/\u2028/g, '\\u2028')
-                  .replace(/\u2029/g, '\\u2029');
-                try {
-                  await send('Runtime.evaluate', {
-                    expression: `if (typeof window.__ag_on_activity_previews === 'function') { window.__ag_on_activity_previews(${JSON.stringify(reqId)}, ${payloadJson}); }`,
-                    returnByValue: false
-                  });
-                } catch {}
-              };
+              const replyActivityPreviews = (outObj) => invokePageCallback('__ag_on_activity_previews', reqId, outObj);
               const { activeConfig } = bundleCtrl.getState();
               if (!activityPreviewReader || !activeConfig.enabled || !activeConfig.modules?.activityView) {
                 if (reqId) {
@@ -999,18 +1039,7 @@ export function createCdpManager({
               }
               if (typeof req?.reqId !== 'string' || !req.reqId) return;
               const reqId = req.reqId;
-              const replyUsageAnalytics = async (outObj) => {
-                if (ws.readyState !== WebSocket.OPEN) return;
-                const args = [reqId, outObj].map((value) =>
-                  JSON.stringify(value).replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029')
-                );
-                try {
-                  await send('Runtime.evaluate', {
-                    expression: `if (typeof window.__ag_on_usage_analytics === 'function') { window.__ag_on_usage_analytics(${args.join(', ')}); }`,
-                    returnByValue: false
-                  });
-                } catch {}
-              };
+              const replyUsageAnalytics = (outObj) => invokePageCallback('__ag_on_usage_analytics', reqId, outObj);
               const { activeConfig } = bundleCtrl.getState();
               if (!usageAnalyticsReader || !activeConfig.enabled || !activeConfig.modules?.usageAnalytics) {
                 void replyUsageAnalytics({ ok: false, sqliteAvailable: Boolean(usageAnalyticsReader), error: 'disabled' });
@@ -1047,20 +1076,13 @@ export function createCdpManager({
                 let out;
                 try {
                   out = await checkForUpdates({ targetDir: ROOT_DIR });
+                  if (out?.ok && typeof out.targetRef === 'string' && out.targetRef.trim()) {
+                    lastVerifiedUpdateRef = out.targetRef.trim();
+                  }
                 } catch (err) {
                   out = { ok: false, status: 'error', error: err?.message || String(err || 'Check failed') };
                 }
-                if (ws.readyState === WebSocket.OPEN) {
-                  const payloadJson = JSON.stringify(out)
-                    .replace(/\u2028/g, '\\u2028')
-                    .replace(/\u2029/g, '\\u2029');
-                  try {
-                    await send('Runtime.evaluate', {
-                      expression: `if (typeof window.__ag_on_settings_state === 'function') { window.__ag_on_settings_state(${JSON.stringify(reqId)}, ${payloadJson}); }`,
-                      returnByValue: false
-                    });
-                  } catch {}
-                }
+                await invokePageCallback('__ag_on_settings_state', reqId, out);
               })();
               return;
             }
@@ -1071,7 +1093,8 @@ export function createCdpManager({
                 req = msg.params.payload ? JSON.parse(String(msg.params.payload)) : {};
               } catch {}
               const reqId = String(req?.reqId || '');
-              const ref = typeof req?.ref === 'string' && req.ref.trim() ? req.ref.trim() : 'main';
+              const requestedRef = typeof req?.ref === 'string' && req.ref.trim() ? req.ref.trim() : 'main';
+              const ref = requestedRef === 'main' || requestedRef === lastVerifiedUpdateRef ? requestedRef : 'main';
               void (async () => {
                 let out;
                 if (updateApplyInFlight) {
@@ -1094,17 +1117,7 @@ export function createCdpManager({
                     }
                   }
                 }
-                if (ws.readyState === WebSocket.OPEN) {
-                  const payloadJson = JSON.stringify(out)
-                    .replace(/\u2028/g, '\\u2028')
-                    .replace(/\u2029/g, '\\u2029');
-                  try {
-                    await send('Runtime.evaluate', {
-                      expression: `if (typeof window.__ag_on_settings_state === 'function') { window.__ag_on_settings_state(${JSON.stringify(reqId)}, ${payloadJson}); }`,
-                      returnByValue: false
-                    });
-                  } catch {}
-                }
+                await invokePageCallback('__ag_on_settings_state', reqId, out);
               })();
               return;
             }
@@ -1164,33 +1177,12 @@ export function createCdpManager({
                 const out = {
                   ok: true,
                   version: cachedPatchVersion,
-                  config: {
-                    enabled: activeConfig.enabled,
-                    telemetryLayout: activeConfig.telemetryLayout,
-                    telemetryCacheMode: activeConfig.telemetryCacheMode,
-                    quotaStyle: activeConfig.quotaStyle,
-                    quotaOtherStyle: activeConfig.quotaOtherStyle,
-                    activityView: activeConfig.activityView,
-                    fonts: Object.assign({ mode: 'global', global: '', ui: '', chat: '', code: '' }, activeConfig.fonts || {}),
-                    promptSuggestionModel: activeConfig.promptSuggestionModel,
-                    sshHosts: Array.isArray(activeConfig.sshHosts) ? activeConfig.sshHosts : [],
-                    modules: Object.assign({}, activeConfig.modules)
-                  },
+                  config: buildSettingsConfigSnapshot(activeConfig),
                   agyStatus,
                   modelsInfo,
                   installedFonts
                 };
-                if (ws.readyState === WebSocket.OPEN) {
-                  const payloadJson = JSON.stringify(out)
-                    .replace(/\u2028/g, '\\u2028')
-                    .replace(/\u2029/g, '\\u2029');
-                  try {
-                    await send('Runtime.evaluate', {
-                      expression: `if (typeof window.__ag_on_settings_state === 'function') { window.__ag_on_settings_state(${JSON.stringify(reqId)}, ${payloadJson}); }`,
-                      returnByValue: false
-                    });
-                  } catch {}
-                }
+                await invokePageCallback('__ag_on_settings_state', reqId, out);
               })();
               return;
             }
@@ -1248,31 +1240,10 @@ export function createCdpManager({
                   ok: Boolean(writeRes.ok),
                   error: writeRes.error || '',
                   version: cachedPatchVersion,
-                  config: {
-                    enabled: activeConfig.enabled,
-                    telemetryLayout: activeConfig.telemetryLayout,
-                    telemetryCacheMode: activeConfig.telemetryCacheMode,
-                    quotaStyle: activeConfig.quotaStyle,
-                    quotaOtherStyle: activeConfig.quotaOtherStyle,
-                    activityView: activeConfig.activityView,
-                    fonts: Object.assign({ mode: 'global', global: '', ui: '', chat: '', code: '' }, activeConfig.fonts || {}),
-                    promptSuggestionModel: activeConfig.promptSuggestionModel,
-                    sshHosts: Array.isArray(activeConfig.sshHosts) ? activeConfig.sshHosts : [],
-                    modules: Object.assign({}, activeConfig.modules)
-                  },
+                  config: buildSettingsConfigSnapshot(activeConfig),
                   agyStatus
                 };
-                if (ws.readyState === WebSocket.OPEN) {
-                  const payloadJson = JSON.stringify(out)
-                    .replace(/\u2028/g, '\\u2028')
-                    .replace(/\u2029/g, '\\u2029');
-                  try {
-                    await send('Runtime.evaluate', {
-                      expression: `if (typeof window.__ag_on_settings_state === 'function') { window.__ag_on_settings_state(${JSON.stringify(reqId)}, ${payloadJson}); }`,
-                      returnByValue: false
-                    });
-                  } catch {}
-                }
+                await invokePageCallback('__ag_on_settings_state', reqId, out);
               })();
               return;
             }
@@ -1321,8 +1292,9 @@ export function createCdpManager({
           }
           for (const [, cb] of pendingCallbacks) cb(null);
           pendingCallbacks.clear();
-          const wasAttached = attachedTargets.delete(target.id);
-          targetThemeModes.delete(target.id);
+          const isCurrentWs = attachedTargets.get(target.id)?.ws === ws;
+          const wasAttached = isCurrentWs ? attachedTargets.delete(target.id) : false;
+          if (isCurrentWs) targetThemeModes.delete(target.id);
           if (wasAttached && hadAttachedTarget && attachedTargets.size === 0 && !runOnce && !superseded) {
             triggerFastWatch(30000);
           }

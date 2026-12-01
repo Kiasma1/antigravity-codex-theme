@@ -6,23 +6,20 @@ import path from 'node:path';
 import os from 'node:os';
 import { spawn, spawnSync } from 'node:child_process';
 import {
+  CDP_RELAUNCH_GUARD_FILE,
   NON_HOST_CMD_RE,
   isPidAlive,
   parsePosixEtimeSeconds,
+  readJsonSafe,
   readPortFromFile,
   sleepSync,
   stripUtf8Bom
 } from '../shared.mjs';
 
-export const CDP_RELAUNCH_GUARD_FILE = path.join(os.tmpdir(), 'ag-codex-cdp-relaunch-guard.json');
+export { CDP_RELAUNCH_GUARD_FILE };
 
 function readJsonGuardSafe(filePath) {
-  try {
-    if (!fs.existsSync(filePath)) return {};
-    return JSON.parse(stripUtf8Bom(fs.readFileSync(filePath, 'utf8')));
-  } catch {
-    return {};
-  }
+  return readJsonSafe(filePath, {});
 }
 
 export function evaluateColdStartDecision({
@@ -391,13 +388,27 @@ export function createCdpRelaunchController() {
           if (!isPidAlive(proc.pid)) break;
           sleepSync(80);
         }
-        if (isPidAlive(proc.pid) && process.platform !== 'win32') {
-          try {
-            process.kill(proc.pid, 'SIGKILL');
-          } catch {}
+        if (isPidAlive(proc.pid)) {
+          if (process.platform === 'win32') {
+            try {
+              spawnSync('taskkill', ['/PID', String(proc.pid), '/F'], {
+                windowsHide: true,
+                stdio: 'ignore',
+                timeout: 4000
+              });
+            } catch {}
+          } else {
+            try {
+              process.kill(proc.pid, 'SIGKILL');
+            } catch {}
+          }
           for (let i = 0; i < 15 && isPidAlive(proc.pid); i++) {
             sleepSync(60);
           }
+        }
+        if (isPidAlive(proc.pid)) {
+          console.error(`[Daemon] Cold-start auto-relaunch aborted: old PID ${proc.pid} did not exit.`);
+          return false;
         }
         sleepSync(180);
 

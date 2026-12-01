@@ -61,7 +61,7 @@ export const FEATURE_GROUPS = Object.freeze({
   metrics: {
     id: 'metrics',
     label: '实时会话状态指示、一/二级统计面板与每轮尾部统计',
-    configKeys: ['metrics'],
+    configKeys: ['metrics', 'quota', 'quotaSidebar'],
     sparsePaths: [
       '/core/styles/30-telemetry.css',
       '/core/styles/35-quota.css',
