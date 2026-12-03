@@ -1,8 +1,14 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import {
+  openSafeLocalBrowserFile,
+  parseWindowsCommandExe,
+  resolveWindowsDefaultBrowserExe
+} from '../core/daemon/cdp-bridge.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const src = fs.readFileSync(path.join(__dirname, 'custom.js'), 'utf8');
@@ -10,7 +16,7 @@ const src = fs.readFileSync(path.join(__dirname, 'custom.js'), 'utf8');
 // Extract and verify pure helper functions directly from user/custom.js without editing production exports
 const harnessCode = src.replace(
   /\n\s*if \(ctx && typeof ctx\.onCleanup/,
-  '\n  window.__testApi = { isManagedCommand, nextPonytailCommand, nextAdhdCommand, computeActiveTurnIndex, extractTurnPromptInfo, formatPromptTooltip, applyLocalChatModeCommands, onGlobalKeyDown, fillComposerCommand };\n  if (ctx && typeof ctx.onCleanup'
+  '\n  window.__testApi = { isManagedCommand, nextPonytailCommand, nextAdhdCommand, computeActiveTurnIndex, extractTurnPromptInfo, formatPromptTooltip, applyLocalChatModeCommands, onGlobalKeyDown, fillComposerCommand, parseLocalFileCandidate, findTargetInProps, extractLocalFileTarget, onExternalLinkContextMenu, onExternalLinkAltClick };\n  if (ctx && typeof ctx.onCleanup'
 );
 
 const cleanups = [];
@@ -32,12 +38,17 @@ const fakeEl = () => ({
   getBoundingClientRect() { return { top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0 }; }
 });
 
+let mockOsAttr = 'win32';
 const sandbox = {
   window: null,
   document: {
     hidden: false,
     body: fakeEl(),
-    documentElement: { clientWidth: 1280, clientHeight: 800 },
+    documentElement: {
+      clientWidth: 1280,
+      clientHeight: 800,
+      getAttribute: (k) => (k === 'data-ag-os' ? mockOsAttr : null)
+    },
     activeElement: null,
     getElementById() { return null; },
     querySelector() { return null; },
@@ -53,6 +64,7 @@ const sandbox = {
   clearInterval() {},
   requestAnimationFrame: (cb) => { cb(); return 3; },
   cancelAnimationFrame() {},
+  URL,
   console
 };
 sandbox.window = {
@@ -179,9 +191,291 @@ assert.equal(api.computeActiveTurnIndex([-900, -300, 150], 180), 2);
   sandbox.document.activeElement = null;
 }
 
-// 4. Clean teardown runs without throwing
+// 4. Local file chip actions: parsing, React fiber extraction, right-click menu & Alt+Click
+{
+  const parsedFileUrl = api.parseLocalFileCandidate('file:///d:/%E8%8D%AF%E6%B0%B4/%E5%8F%A4%E9%92%B1.html#top');
+  assert.equal(parsedFileUrl?.kind, 'local');
+  assert.equal(parsedFileUrl?.canOpenInBrowser, true);
+  assert.equal(parsedFileUrl?.label, '古钱.html');
+  assert.equal(parsedFileUrl?.copyText, 'd:/药水/古钱.html');
+  assert.equal(parsedFileUrl?.fileUrl, 'file:///d:/%E8%8D%AF%E6%B0%B4/%E5%8F%A4%E9%92%B1.html');
+
+  const parsedWinPath = api.parseLocalFileCandidate('d:\\药水\\古钱后处理与上蜡速查卡.html');
+  assert.equal(parsedWinPath?.kind, 'local');
+  assert.equal(parsedWinPath?.canOpenInBrowser, true);
+  assert.equal(parsedWinPath?.label, '古钱后处理与上蜡速查卡.html');
+
+  const parsedJs = api.parseLocalFileCandidate('file:///d:/test/app.js:42');
+  assert.equal(parsedJs?.kind, 'local');
+  assert.equal(parsedJs?.canOpenInBrowser, false);
+  assert.equal(parsedJs?.label, 'app.js');
+  assert.equal(parsedJs?.fileUrl, 'file:///d:/test/app.js');
+
+  assert.equal(api.parseLocalFileCandidate('https://example.com/docs'), null);
+  assert.equal(api.parseLocalFileCandidate('file://evil-host/share/a.html'), null);
+  assert.equal(api.parseLocalFileCandidate('javascript:alert(1)'), null);
+
+  const fiberHit = api.findTargetInProps(
+    {
+      other: 'https://unrelated.example/x',
+      item: { value: { absoluteUri: 'file:///d:/%E8%8D%AF%E6%B0%B4/%E5%8F%A4%E9%92%B1%E9%80%9F%E6%9F%A5%E5%8D%A1.html' } }
+    },
+    '古钱速查卡.html'
+  );
+  assert.equal(fiberHit?.kind, 'local');
+  assert.equal(fiberHit?.canOpenInBrowser, true);
+  assert.equal(fiberHit?.label, '古钱速查卡.html');
+
+  const openedPayloads = [];
+  const revealedUrls = [];
+  let shownMenuItems = null;
+  let nextMenuPick = 'open-external-browser';
+  sandbox.window.__agOpenLocalFile = (payload) => openedPayloads.push(JSON.parse(payload));
+  sandbox.window.electronNative = {
+    showContextMenu: async (items) => {
+      shownMenuItems = items;
+      return nextMenuPick;
+    },
+    revealInFilePicker: async (fileUrl) => {
+      revealedUrls.push(fileUrl);
+    },
+    openExternal: () => {}
+  };
+
+  const makeMentionChip = (uri, text) => {
+    const chip = {
+      nodeType: 1,
+      textContent: text,
+      getAttribute: () => null,
+      querySelector: () => null,
+      closest: (sel) => (String(sel).includes('.context-scope-mention') ? chip : null),
+      __reactFiber$mock: {
+        memoizedProps: { mention: { absoluteUri: uri } },
+        return: null
+      }
+    };
+    return chip;
+  };
+
+  // Right-click on .html chip: Copy + Open in External Browser + Reveal in Explorer
+  const htmlChip = makeMentionChip('file:///d:/%E8%8D%AF%E6%B0%B4/%E9%80%9F%E6%9F%A5%E5%8D%A1.html', '速查卡.html');
+  let ctxPrevented = false;
+  let ctxStopped = false;
+  nextMenuPick = 'open-external-browser';
+  api.onExternalLinkContextMenu({
+    target: htmlChip,
+    preventDefault: () => { ctxPrevented = true; },
+    stopImmediatePropagation: () => { ctxStopped = true; }
+  });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(ctxPrevented, true, 'right-click on .html chip should intercept native menu');
+  assert.equal(ctxStopped, true);
+  assert.deepEqual(
+    Array.from(shownMenuItems, (it) => it.label),
+    ['复制', '在外部浏览器打开', '在资源管理器中打开']
+  );
+  assert.equal(openedPayloads.length, 1);
+  assert.match(openedPayloads[0].target, /^file:\/\/\/d:\/.+\.html$/i);
+
+  // Right-click on non-HTML (.js) chip: Copy + Reveal in Explorer
+  const jsChip = makeMentionChip('file:///d:/test/index.js', 'index.js');
+  let jsPrevented = false;
+  shownMenuItems = null;
+  nextMenuPick = 'reveal-in-explorer';
+  api.onExternalLinkContextMenu({
+    target: jsChip,
+    preventDefault: () => { jsPrevented = true; },
+    stopImmediatePropagation: () => {}
+  });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(jsPrevented, true, 'right-click on other local file chip should show Explorer reveal menu');
+  assert.deepEqual(
+    Array.from(shownMenuItems, (it) => it.label),
+    ['复制', '在资源管理器中打开']
+  );
+  assert.deepEqual(revealedUrls, ['file:///d:/test/index.js']);
+
+  // Right-click on http(s) web link must pass through untouched
+  const webLink = {
+    nodeType: 1,
+    textContent: 'GitHub',
+    getAttribute: (k) => (k === 'href' ? 'https://github.com/Kiasma1/antigravity-codex-theme' : null),
+    querySelector: () => null,
+    closest: (sel) => (String(sel).includes('a[href^="file:"]') ? null : null)
+  };
+  let webPrevented = false;
+  shownMenuItems = null;
+  api.onExternalLinkContextMenu({
+    target: webLink,
+    preventDefault: () => { webPrevented = true; },
+    stopImmediatePropagation: () => {}
+  });
+  assert.equal(webPrevented, false);
+  assert.equal(shownMenuItems, null);
+
+  // Plain left-click must NOT be intercepted; Alt+left-click opens browser (.html) or Explorer (.js)
+  let plainPrevented = false;
+  api.onExternalLinkAltClick({
+    altKey: false,
+    ctrlKey: false,
+    metaKey: false,
+    shiftKey: false,
+    button: 0,
+    target: htmlChip,
+    preventDefault: () => { plainPrevented = true; },
+    stopImmediatePropagation: () => {}
+  });
+  assert.equal(plainPrevented, false, 'plain left-click must keep built-in source viewer');
+  assert.equal(openedPayloads.length, 1);
+
+  let altHtmlPrevented = false;
+  api.onExternalLinkAltClick({
+    altKey: true,
+    ctrlKey: false,
+    metaKey: false,
+    shiftKey: false,
+    button: 0,
+    target: htmlChip,
+    preventDefault: () => { altHtmlPrevented = true; },
+    stopImmediatePropagation: () => {}
+  });
+  assert.equal(altHtmlPrevented, true, 'Alt+left-click on .html should open in external browser');
+  assert.equal(openedPayloads.length, 2);
+
+  let altJsPrevented = false;
+  api.onExternalLinkAltClick({
+    altKey: true,
+    ctrlKey: false,
+    metaKey: false,
+    shiftKey: false,
+    button: 0,
+    target: jsChip,
+    preventDefault: () => { altJsPrevented = true; },
+    stopImmediatePropagation: () => {}
+  });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(altJsPrevented, true, 'Alt+left-click on other local file should reveal in Explorer');
+  assert.equal(revealedUrls.length, 2);
+
+  // Non-Windows hosts must leave right-click and Alt+left-click completely untouched
+  mockOsAttr = 'darwin';
+  let macPrevented = false;
+  shownMenuItems = null;
+  api.onExternalLinkContextMenu({
+    target: htmlChip,
+    preventDefault: () => { macPrevented = true; },
+    stopImmediatePropagation: () => {}
+  });
+  api.onExternalLinkAltClick({
+    altKey: true,
+    ctrlKey: false,
+    metaKey: false,
+    shiftKey: false,
+    button: 0,
+    target: htmlChip,
+    preventDefault: () => { macPrevented = true; },
+    stopImmediatePropagation: () => {}
+  });
+  assert.equal(macPrevented, false, 'non-Windows host must not intercept local file chips');
+  assert.equal(shownMenuItems, null);
+  mockOsAttr = 'win32';
+}
+
+// 5. Daemon-side openSafeLocalBrowserFile security & Windows browser launcher verification
+{
+  assert.equal(
+    parseWindowsCommandExe('"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" --single-argument %1'),
+    'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe'
+  );
+  assert.equal(
+    parseWindowsCommandExe('"%LocalAppData%\\Programs\\Arc\\arc.exe" "%1"', { LocalAppData: 'C:\\Users\\u\\AppData\\Local' }),
+    'C:\\Users\\u\\AppData\\Local\\Programs\\Arc\\arc.exe'
+  );
+
+  const mockChromeExe = 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
+  const mockRegQuery = (_bin, args) => {
+    const key = String(args[1] || '');
+    if (key.includes('UserChoice')) return '    ProgId    REG_SZ    ChromeHTML\r\n';
+    if (key.includes('ChromeHTML')) return `    (Default)    REG_SZ    "${mockChromeExe}" --single-argument %1\r\n`;
+    return '';
+  };
+  assert.equal(
+    resolveWindowsDefaultBrowserExe({
+      execFileSyncFn: mockRegQuery,
+      fsMod: { existsSync: (p) => p === mockChromeExe }
+    }),
+    mockChromeExe
+  );
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-open-local-'));
+  const htmlFile = path.join(tmpDir, '测试速查卡.html');
+  const exeFile = path.join(tmpDir, 'fake.exe');
+  fs.writeFileSync(htmlFile, '<h1>ok</h1>', 'utf8');
+  fs.writeFileSync(exeFile, 'nope', 'utf8');
+  try {
+    const spawns = [];
+    const mockSpawn = (cmd, args) => {
+      spawns.push({ cmd, args });
+      return { on() {}, unref() {} };
+    };
+    const mockFsWithChrome = {
+      existsSync: (p) => p === mockChromeExe || fs.existsSync(p),
+      realpathSync: (p) => fs.realpathSync(p),
+      statSync: (p) => fs.statSync(p)
+    };
+
+    const r1 = openSafeLocalBrowserFile(pathToFileURL(htmlFile).href + '#sec1', {
+      execFileSyncFn: mockRegQuery,
+      spawnFn: mockSpawn,
+      fsMod: mockFsWithChrome,
+      platform: 'win32'
+    });
+    assert.equal(r1.ok, true);
+    assert.equal(spawns.length, 1);
+    assert.equal(spawns[0].cmd, mockChromeExe);
+    assert.ok(spawns[0].args[0].startsWith('file:///') && spawns[0].args[0].endsWith('#sec1'));
+
+    // When registry lookup fails, falls back to explorer.exe with raw local path
+    const r2 = openSafeLocalBrowserFile(htmlFile, {
+      execFileSyncFn: () => { throw new Error('no reg'); },
+      spawnFn: mockSpawn,
+      platform: 'win32'
+    });
+    assert.equal(r2.ok, true);
+    assert.equal(spawns.length, 2);
+    assert.equal(spawns[1].cmd, 'explorer.exe');
+    assert.equal(spawns[1].args[0], fs.realpathSync(htmlFile));
+
+    assert.equal(openSafeLocalBrowserFile(htmlFile, { platform: 'darwin', spawnFn: mockSpawn }).reason, 'windows-only');
+    assert.equal(openSafeLocalBrowserFile(htmlFile, { platform: 'linux', spawnFn: mockSpawn }).reason, 'windows-only');
+    assert.equal(openSafeLocalBrowserFile(exeFile, { execFileSyncFn: mockRegQuery, spawnFn: mockSpawn, platform: 'win32' }).reason, 'disallowed-ext');
+    assert.equal(openSafeLocalBrowserFile('\\\\evil\\share\\a.html', { execFileSyncFn: mockRegQuery, spawnFn: mockSpawn, platform: 'win32' }).reason, 'invalid-path');
+    assert.equal(openSafeLocalBrowserFile('file://evil-host/share/a.html', { execFileSyncFn: mockRegQuery, spawnFn: mockSpawn, platform: 'win32' }).reason, 'remote-unc-blocked');
+    assert.equal(openSafeLocalBrowserFile(path.join(tmpDir, 'missing.html'), { execFileSyncFn: mockRegQuery, spawnFn: mockSpawn, platform: 'win32' }).reason, 'not-found');
+    assert.equal(
+      openSafeLocalBrowserFile(htmlFile, {
+        execFileSyncFn: mockRegQuery,
+        spawnFn: mockSpawn,
+        platform: 'win32',
+        fsMod: {
+          existsSync: () => true,
+          realpathSync: () => exeFile,
+          statSync: () => ({ isFile: () => true })
+        }
+      }).reason,
+      'disallowed-ext',
+      'symlink resolving to disallowed extension must be blocked'
+    );
+    assert.equal(spawns.length, 2, 'blocked targets must never spawn');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+// 6. Clean teardown runs without throwing
 assert.equal(cleanups.length, 1);
 cleanups[0]();
 assert.equal(sandbox.window.__ag_set_session_modes, undefined);
+assert.equal(sandbox.window.__ag_on_open_local_file, undefined);
 
 console.log('custom.test.mjs: all assertions passed');

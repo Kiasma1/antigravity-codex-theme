@@ -19,8 +19,8 @@
       "bytes": 10497
     },
     "daemon/cdp-bridge.mjs": {
-      "sha256": "a8097cb297a0f1ddbbc1f554f3ffe6b4b80e5b23fde3b1324575b07c6d0e9903",
-      "bytes": 64857
+      "sha256": "18db9e9e69057485b34ec02a0fa221808289d659ff8aa0ca82faca5c109b7c90",
+      "bytes": 70932
     },
     "daemon/cdp-relaunch.mjs": {
       "sha256": "8f5199713e158039157c595a7c869542d2f3da1ac75e0250fd0af6fe961d8f3c",

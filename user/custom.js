@@ -3,8 +3,11 @@
  *
  * 1. Clickable `Ponytail` / `ADHD` mode pills in the Settings row (cycle/toggle into composer)
  * 2. Hover-reveal "My Prompts" outline rail + Alt+ArrowUp/ArrowDown jump navigation
+ * 3. Windows-only local file chip actions (right-click menu under "复制" + Alt+Click; plain left-click unchanged):
+ *    - Browser-viewable files (.html/.htm/.xhtml/.svg/.pdf): "在外部浏览器打开" + "在资源管理器中打开"
+ *    - Other local files: "在资源管理器中打开" (native Electron `revealInFilePicker`)
  *
- * Zero core/ edits. All observers, timers, hooks, and DOM nodes clean up via ctx.onCleanup.
+ * All observers, timers, hooks, and DOM nodes clean up via ctx.onCleanup.
  */
 (() => {
   if (window.top !== window) return;
@@ -60,6 +63,40 @@
   const MAX_TURN_CACHE = 2000;
   const previewCache = typeof WeakMap !== 'undefined' ? new WeakMap() : null;
   const KEY_GUARD_SEL = '.monaco-editor, .monaco-diff-editor, .xterm, textarea, input';
+  const ALLOWED_LOCAL_BROWSER_EXT_RE = /\.(?:html?|xhtml|svg|pdf|mhtml?)$/i;
+  const HINT_FILENAME_RE = /([^\s/\\:*?"<>|]+\.[a-zA-Z0-9]{1,12})/;
+  const LINK_CHIP_SEL = 'a[href^="file:"], .context-scope-mention, [data-path], [data-file-path], [data-uri], [data-href^="file:"]';
+  const LINK_SKIP_SCOPE_SEL =
+    '[data-lexical-editor="true"], [data-testid="conversation-row-sidebar"], [data-testid="conversation-row-history"], [role="dialog"], [role="menu"], [role="listbox"], #ag-qnav-root, #ag-session-modes';
+  const PATH_PROP_KEYS = new Set([
+    'href',
+    'url',
+    'uri',
+    'absoluteUri',
+    'fileUri',
+    'absolutePath',
+    'filePath',
+    'fullPath',
+    'fsPath',
+    'path',
+    'targetUrl',
+    'link'
+  ]);
+  const SKIP_PROP_KEYS = new Set([
+    'children',
+    '_owner',
+    '_store',
+    'stateNode',
+    'return',
+    'sibling',
+    'child',
+    'alternate',
+    'ref',
+    'style',
+    'className'
+  ]);
+  let openLocalReqSeq = 0;
+  const pendingOpenLocalReqs = new Map();
 
   const modesByCid = (window.__ag_session_modes_by_cid = window.__ag_session_modes_by_cid || {});
 
@@ -1227,6 +1264,386 @@
   }
 
   // ==========================================================================
+  // Feature 3: Local File Chip Actions (External Browser + File Explorer)
+  // ==========================================================================
+  function localPathToFileUrl(localPath) {
+    const normalized = String(localPath || '').replace(/\\/g, '/');
+    if (!normalized) return '';
+    const prefix = /^[a-zA-Z]:\//.test(normalized) ? 'file:///' : normalized.startsWith('/') ? 'file://' : '';
+    if (!prefix) return '';
+    const encoded = normalized
+      .split('/')
+      .map((seg, i) => (i === 0 && /^[a-zA-Z]:$/.test(seg) ? seg : encodeURIComponent(seg)))
+      .join('/');
+    return prefix + encoded;
+  }
+
+  function stripLineSuffix(p) {
+    return String(p || '').replace(/(?::\d+){1,2}$/, '');
+  }
+
+  function parseLocalFileCandidate(raw) {
+    if (typeof raw !== 'string') return null;
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.length > 2048 || /[\x00-\x1f]/.test(trimmed)) return null;
+
+    if (/^file:\/\//i.test(trimmed)) {
+      try {
+        const u = new URL(trimmed);
+        if (u.protocol !== 'file:') return null;
+        if (u.hostname && u.hostname.toLowerCase() !== 'localhost') return null;
+        let decodedPath = decodeURIComponent(u.pathname || '');
+        if (/^\/[a-zA-Z]:[\\/]/.test(decodedPath)) decodedPath = decodedPath.slice(1);
+        decodedPath = stripLineSuffix(decodedPath);
+        if (!decodedPath || decodedPath.startsWith('\\\\') || decodedPath.startsWith('//')) return null;
+        const base = decodedPath.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || '';
+        if (!base || /^[a-zA-Z]:$/.test(base)) return null;
+        const cleanFileUrl = localPathToFileUrl(decodedPath);
+        if (!cleanFileUrl) return null;
+        const hash = u.hash && !/[\x00-\x1f]/.test(u.hash) ? u.hash : '';
+        return {
+          kind: 'local',
+          target: cleanFileUrl + hash,
+          fileUrl: cleanFileUrl,
+          copyText: decodedPath,
+          label: base,
+          canOpenInBrowser: ALLOWED_LOCAL_BROWSER_EXT_RE.test(decodedPath)
+        };
+      } catch {
+        return null;
+      }
+    }
+
+    if (/^[a-zA-Z]:[\\/]/.test(trimmed) || (trimmed.startsWith('/') && !trimmed.startsWith('//'))) {
+      const hashIdx = trimmed.indexOf('#');
+      const rawNoHash = hashIdx > 0 ? trimmed.slice(0, hashIdx) : trimmed;
+      const hash = hashIdx > 0 ? trimmed.slice(hashIdx) : '';
+      const cleanPath = stripLineSuffix(rawNoHash.split('?')[0]);
+      if (!cleanPath || cleanPath.startsWith('\\\\') || cleanPath.startsWith('//')) return null;
+      const base = cleanPath.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || '';
+      if (!base || /^[a-zA-Z]:$/.test(base)) return null;
+      const cleanFileUrl = localPathToFileUrl(cleanPath);
+      if (!cleanFileUrl) return null;
+      return {
+        kind: 'local',
+        target: cleanFileUrl + hash,
+        fileUrl: cleanFileUrl,
+        copyText: cleanPath,
+        label: base,
+        canOpenInBrowser: ALLOWED_LOCAL_BROWSER_EXT_RE.test(cleanPath)
+      };
+    }
+
+    return null;
+  }
+
+  function findTargetInProps(rootObj, hintName) {
+    if (!rootObj || typeof rootObj !== 'object') return null;
+    const hintLow = String(hintName || '').trim().toLowerCase();
+    const seen = typeof WeakSet !== 'undefined' ? new WeakSet() : null;
+    let visited = 0;
+    let best = null;
+    let bestScore = -1;
+
+    const visit = (val, depth, keyName) => {
+      if (visited >= 120 || depth > 4 || val == null) return;
+      visited += 1;
+      if (typeof val === 'string') {
+        const parsed = parseLocalFileCandidate(val);
+        if (!parsed) return;
+        let score = 1;
+        if (keyName && PATH_PROP_KEYS.has(keyName)) score += 10;
+        if (hintLow) {
+          const lblLow = String(parsed.label || '').toLowerCase();
+          const pathLow = String(parsed.copyText || '').toLowerCase();
+          if (lblLow === hintLow) score += 25;
+          else if (pathLow.includes(hintLow)) score += 15;
+        }
+        if (score > bestScore) {
+          bestScore = score;
+          best = parsed;
+        }
+        return;
+      }
+      if (typeof val !== 'object') return;
+      if (val.nodeType !== undefined || val === window || val === document) return;
+      if (seen) {
+        if (seen.has(val)) return;
+        seen.add(val);
+      }
+      if (Array.isArray(val)) {
+        const cap = Math.min(val.length, 16);
+        for (let i = 0; i < cap; i++) visit(val[i], depth + 1, keyName);
+        return;
+      }
+      const keys = Object.keys(val);
+      const cap = Math.min(keys.length, 32);
+      for (let i = 0; i < cap; i++) {
+        const k = keys[i];
+        if (!k || k.startsWith('__') || SKIP_PROP_KEYS.has(k)) continue;
+        let child;
+        try {
+          child = val[k];
+        } catch {
+          continue;
+        }
+        visit(child, depth + 1, k);
+      }
+    };
+
+    visit(rootObj, 0, '');
+    return best;
+  }
+
+  function extractHintFilename(el) {
+    const raw = cleanSingleLine(el && el.textContent, 260);
+    if (!raw) return '';
+    const m = raw.match(HINT_FILENAME_RE);
+    return m && m[1] ? m[1] : '';
+  }
+
+  function extractLocalFileTarget(rawTargetEl) {
+    const el =
+      rawTargetEl && rawTargetEl.nodeType === 1
+        ? rawTargetEl
+        : rawTargetEl && rawTargetEl.parentElement
+        ? rawTargetEl.parentElement
+        : null;
+    if (!el || !el.closest) return null;
+    if (el.closest(LINK_SKIP_SCOPE_SEL)) return null;
+
+    let chip = el.closest(LINK_CHIP_SEL);
+    let fromTextFallback = false;
+    if (!chip && el.closest('[data-markdown-root]')) {
+      const btn = el.closest('button, [role="button"]');
+      if (btn && extractHintFilename(btn)) {
+        chip = btn;
+        fromTextFallback = true;
+      }
+    }
+    if (!chip) return null;
+
+    const hintName = extractHintFilename(chip) || extractHintFilename(el);
+
+    const attrNodes = [chip];
+    const parentAnchor = chip.closest('a[href^="file:"]');
+    if (parentAnchor && parentAnchor !== chip) attrNodes.push(parentAnchor);
+    if (typeof chip.querySelector === 'function') {
+      const inner = chip.querySelector('a[href^="file:"], [data-path], [data-file-path], [data-uri], [data-href^="file:"]');
+      if (inner && inner !== chip) attrNodes.push(inner);
+    }
+
+    const attrNames = ['href', 'data-href', 'data-uri', 'data-path', 'data-file-path', 'title', 'aria-label'];
+    for (let i = 0; i < attrNodes.length; i++) {
+      const node = attrNodes[i];
+      if (!node || typeof node.getAttribute !== 'function') continue;
+      for (let j = 0; j < attrNames.length; j++) {
+        const parsed = parseLocalFileCandidate(node.getAttribute(attrNames[j]));
+        if (parsed) return parsed;
+      }
+    }
+
+    const roots = [el];
+    if (chip !== el) roots.push(chip);
+    for (let r = 0; r < roots.length; r++) {
+      let f = getReactFiber(roots[r]);
+      for (let d = 0; f && d < 16; d++, f = f.return) {
+        const sn = f.stateNode;
+        if (
+          sn &&
+          sn.nodeType === 1 &&
+          typeof sn.matches === 'function' &&
+          sn.matches('[data-markdown-root], [data-testid="conversation-view"]')
+        ) {
+          break;
+        }
+        const hit = findTargetInProps(f.memoizedProps, hintName);
+        if (hit) {
+          if (fromTextFallback && hintName && hit.label.toLowerCase() !== hintName.toLowerCase()) {
+            continue;
+          }
+          return hit;
+        }
+      }
+    }
+
+    return null;
+  }
+
+  function isWindowsHost() {
+    const de = document.documentElement;
+    const osAttr = de && typeof de.getAttribute === 'function' ? de.getAttribute('data-ag-os') || '' : '';
+    if (osAttr) return /^win/i.test(osAttr);
+    const plat = typeof navigator !== 'undefined' && navigator.platform ? navigator.platform : '';
+    return /win/i.test(plat);
+  }
+
+  function copyTextToClipboard(text) {
+    const s = String(text || '');
+    if (!s) return;
+    if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      navigator.clipboard.writeText(s).catch(() => fallbackCopyText(s));
+      return;
+    }
+    fallbackCopyText(s);
+  }
+
+  function fallbackCopyText(text) {
+    try {
+      if (!document.body) return;
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      ta.style.pointerEvents = 'none';
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      try {
+        document.execCommand('copy');
+      } catch {}
+      ta.remove();
+    } catch {}
+  }
+
+  function getSelectedTextSafe() {
+    try {
+      const sel = window.getSelection ? window.getSelection() : null;
+      return sel ? String(sel.toString() || '').trim() : '';
+    } catch {
+      return '';
+    }
+  }
+
+  function openLocalFileInBrowser(info) {
+    if (!info || !info.target || !info.canOpenInBrowser) return false;
+    if (typeof window.__agOpenLocalFile !== 'function') {
+      showToast('请双击重启 AntigravityCodexThemeDaemon.vbs 以启用外部浏览器打开本地文件', 'warn', 3600);
+      return false;
+    }
+    const reqId = 'ol-' + Date.now() + '-' + ++openLocalReqSeq;
+    const timeoutId = setTimeout(() => {
+      pendingOpenLocalReqs.delete(reqId);
+    }, 6000);
+    pendingOpenLocalReqs.set(reqId, { info, timeoutId });
+    try {
+      window.__agOpenLocalFile(JSON.stringify({ reqId, target: info.target }));
+      return true;
+    } catch {
+      clearTimeout(timeoutId);
+      pendingOpenLocalReqs.delete(reqId);
+      showToast('调用外部浏览器失败', 'warn');
+      return false;
+    }
+  }
+
+  function revealLocalFileInExplorer(info) {
+    if (!info || !info.fileUrl) return false;
+    if (!window.electronNative || typeof window.electronNative.revealInFilePicker !== 'function') {
+      showToast('当前环境不支持在资源管理器中打开', 'warn');
+      return false;
+    }
+    Promise.resolve()
+      .then(() => window.electronNative.revealInFilePicker(info.fileUrl))
+      .catch(() => {
+        showToast('在资源管理器中打开失败：' + cleanSingleLine(info.label, 48), 'warn', 2400);
+      });
+    return true;
+  }
+
+  const onOpenLocalFileResult = (reqId, res) => {
+    if (disposed || !reqId) return;
+    const entry = pendingOpenLocalReqs.get(reqId);
+    if (!entry) return;
+    clearTimeout(entry.timeoutId);
+    pendingOpenLocalReqs.delete(reqId);
+    const label = cleanSingleLine(entry.info && entry.info.label, 48) || '文件';
+    if (res && res.ok) {
+      showToast('已在外部浏览器打开 ' + label);
+      return;
+    }
+    const reason = res && res.reason ? String(res.reason) : '';
+    if (reason === 'not-found') {
+      showToast('未找到本地文件：' + label, 'warn', 2600);
+    } else if (reason === 'disallowed-ext') {
+      showToast('该文件类型不支持在外部浏览器打开', 'warn', 2600);
+    } else {
+      showToast('外部浏览器打开失败：' + label, 'warn', 2600);
+    }
+  };
+  window.__ag_on_open_local_file = onOpenLocalFileResult;
+
+  function onExternalLinkContextMenu(e) {
+    if (disposed || !e || !isWindowsHost()) return;
+    if (!window.electronNative || typeof window.electronNative.showContextMenu !== 'function') return;
+    const info = extractLocalFileTarget(e.target);
+    if (!info) return;
+
+    const canReveal = typeof window.electronNative.revealInFilePicker === 'function';
+    if (!info.canOpenInBrowser && !canReveal) return;
+
+    e.preventDefault();
+    e.stopImmediatePropagation();
+
+    const selText = getSelectedTextSafe();
+    const copyPayload = selText || info.copyText || info.label;
+    const menuItems = [
+      { id: 'copy', label: '复制', type: 'normal', disabled: false, checked: false, accelerator: undefined }
+    ];
+    if (info.canOpenInBrowser) {
+      menuItems.push({
+        id: 'open-external-browser',
+        label: '在外部浏览器打开',
+        type: 'normal',
+        disabled: false,
+        checked: false,
+        accelerator: undefined
+      });
+    }
+    if (canReveal) {
+      menuItems.push({
+        id: 'reveal-in-explorer',
+        label: '在资源管理器中打开',
+        type: 'normal',
+        disabled: false,
+        checked: false,
+        accelerator: undefined
+      });
+    }
+
+    Promise.resolve()
+      .then(() => window.electronNative.showContextMenu(menuItems))
+      .then((picked) => {
+        if (disposed || !picked) return;
+        if (picked === 'copy') {
+          copyTextToClipboard(copyPayload);
+          showToast('已复制', 'info', 1200);
+        } else if (picked === 'open-external-browser') {
+          openLocalFileInBrowser(info);
+        } else if (picked === 'reveal-in-explorer') {
+          revealLocalFileInExplorer(info);
+        }
+      })
+      .catch(() => {});
+  }
+
+  function onExternalLinkAltClick(e) {
+    if (disposed || !e || !isWindowsHost()) return;
+    if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || e.button !== 0) return;
+    const info = extractLocalFileTarget(e.target);
+    if (!info) return;
+    if (info.canOpenInBrowser) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      openLocalFileInBrowser(info);
+    } else if (window.electronNative && typeof window.electronNative.revealInFilePicker === 'function') {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      revealLocalFileInExplorer(info);
+    }
+  }
+
+  // ==========================================================================
   // Unified Render Loop, Hooks & Clean Teardown
   // ==========================================================================
   function renderAll() {
@@ -1288,6 +1705,8 @@
   window.addEventListener('scroll', onGlobalScroll, true);
   document.addEventListener('pointerdown', onTrackActivePane, true);
   document.addEventListener('focusin', onTrackActivePane, true);
+  document.addEventListener('contextmenu', onExternalLinkContextMenu, true);
+  document.addEventListener('click', onExternalLinkAltClick, true);
 
   const pollTimer = setInterval(() => {
     if (!document.hidden) renderAll();
@@ -1316,6 +1735,21 @@
       window.removeEventListener('scroll', onGlobalScroll, true);
       document.removeEventListener('pointerdown', onTrackActivePane, true);
       document.removeEventListener('focusin', onTrackActivePane, true);
+      document.removeEventListener('contextmenu', onExternalLinkContextMenu, true);
+      document.removeEventListener('click', onExternalLinkAltClick, true);
+      for (const entry of pendingOpenLocalReqs.values()) {
+        try {
+          clearTimeout(entry.timeoutId);
+        } catch {}
+      }
+      pendingOpenLocalReqs.clear();
+      if (window.__ag_on_open_local_file === onOpenLocalFileResult) {
+        try {
+          delete window.__ag_on_open_local_file;
+        } catch {
+          window.__ag_on_open_local_file = null;
+        }
+      }
       if (observer) {
         try {
           observer.disconnect();

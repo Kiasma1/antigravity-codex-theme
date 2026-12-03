@@ -4,8 +4,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { execFile } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { execFile, execFileSync, spawn } from 'node:child_process';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   DAEMON_EXTRA_PATTERNS,
   DAEMON_PID_PREFIXES,
@@ -25,6 +25,151 @@ export const ALLOWED_EXTERNAL_LINKS = Object.freeze({
   github: 'https://github.com/Kiasma1/antigravity-codex-theme',
   feedback: 'https://github.com/Kiasma1/antigravity-codex-theme/issues'
 });
+
+export const ALLOWED_LOCAL_BROWSER_EXTS = Object.freeze(
+  new Set(['.html', '.htm', '.xhtml', '.svg', '.pdf', '.mhtml', '.mht'])
+);
+
+let cachedWinBrowserExe = '';
+let cachedWinBrowserAt = 0;
+const WIN_BROWSER_CACHE_TTL_MS = 60000;
+
+export function parseWindowsCommandExe(cmdLine, env = process.env) {
+  if (typeof cmdLine !== 'string') return '';
+  let raw = cmdLine.trim();
+  if (!raw) return '';
+  const quoted = raw.match(/^"([^"]+?\.exe)"/i);
+  let exe = quoted ? quoted[1] : (raw.match(/^([^\s"]+?\.exe)(?=\s|$)/i) || [])[1] || '';
+  if (!exe) return '';
+  exe = exe.replace(/%([^%]+)%/g, (m, k) => (env && typeof env[k] === 'string' ? env[k] : m));
+  return exe.trim();
+}
+
+export function resolveWindowsDefaultBrowserExe({
+  execFileSyncFn = execFileSync,
+  fsMod = fs,
+  env = process.env,
+  useCache = execFileSyncFn === execFileSync && fsMod === fs
+} = {}) {
+  const now = Date.now();
+  if (useCache && cachedWinBrowserExe && now - cachedWinBrowserAt < WIN_BROWSER_CACHE_TTL_MS) {
+    if (fsMod.existsSync(cachedWinBrowserExe)) return cachedWinBrowserExe;
+  }
+  try {
+    const ucOut = String(
+      execFileSyncFn(
+        'reg.exe',
+        ['query', 'HKCU\\Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\https\\UserChoice', '/v', 'ProgId'],
+        { encoding: 'utf8', windowsHide: true, timeout: 2000 }
+      ) || ''
+    );
+    const progMatch = ucOut.match(/\bProgId\s+REG_SZ\s+(\S+)/i);
+    const progId = progMatch ? progMatch[1].trim() : '';
+    if (!progId || !/^[A-Za-z0-9._-]+$/.test(progId)) return '';
+
+    const cmdOut = String(
+      execFileSyncFn('reg.exe', ['query', `HKCR\\${progId}\\shell\\open\\command`, '/ve'], {
+        encoding: 'utf8',
+        windowsHide: true,
+        timeout: 2000
+      }) || ''
+    );
+    const cmdMatch = cmdOut.match(/REG_(?:EXPAND_)?SZ\s+(.+)/i);
+    const exe = cmdMatch ? parseWindowsCommandExe(cmdMatch[1], env) : '';
+    if (!exe || !fsMod.existsSync(exe)) return '';
+    if (useCache) {
+      cachedWinBrowserExe = exe;
+      cachedWinBrowserAt = now;
+    }
+    return exe;
+  } catch {
+    return '';
+  }
+}
+
+export function openSafeLocalBrowserFile(
+  rawTarget,
+  {
+    execFileSyncFn = execFileSync,
+    spawnFn = spawn,
+    platform = process.platform,
+    fsMod = fs,
+    env = process.env
+  } = {}
+) {
+  if (platform !== 'win32') return { ok: false, reason: 'windows-only' };
+  if (typeof rawTarget !== 'string') return { ok: false, reason: 'invalid' };
+  const trimmed = rawTarget.trim();
+  if (!trimmed || trimmed.length > 2048 || /[\x00-\x1f]/.test(trimmed)) {
+    return { ok: false, reason: 'invalid' };
+  }
+
+  let filePath = '';
+  let hash = '';
+  try {
+    if (/^file:\/\//i.test(trimmed)) {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol !== 'file:') return { ok: false, reason: 'invalid-scheme' };
+      if (parsed.hostname && parsed.hostname.toLowerCase() !== 'localhost') {
+        return { ok: false, reason: 'remote-unc-blocked' };
+      }
+      filePath = fileURLToPath(parsed);
+      hash = parsed.hash && !/[\x00-\x1f]/.test(parsed.hash) ? parsed.hash : '';
+    } else if (/^[a-zA-Z]:[\\/]/.test(trimmed) || (trimmed.startsWith('/') && !trimmed.startsWith('//'))) {
+      let candidate = trimmed;
+      const hashIdx = candidate.indexOf('#');
+      if (hashIdx > 0 && !fsMod.existsSync(candidate)) {
+        hash = candidate.slice(hashIdx);
+        candidate = candidate.slice(0, hashIdx);
+      }
+      filePath = path.resolve(candidate);
+    } else {
+      return { ok: false, reason: 'invalid-path' };
+    }
+  } catch {
+    return { ok: false, reason: 'parse-error' };
+  }
+
+  if (!filePath || filePath.startsWith('\\\\') || filePath.startsWith('//')) {
+    return { ok: false, reason: 'remote-unc-blocked' };
+  }
+  const initialExt = path.extname(filePath).toLowerCase();
+  if (!ALLOWED_LOCAL_BROWSER_EXTS.has(initialExt)) {
+    return { ok: false, reason: 'disallowed-ext' };
+  }
+
+  let realPath = '';
+  try {
+    realPath = fsMod.realpathSync(filePath);
+    const st = fsMod.statSync(realPath);
+    if (!st || !st.isFile()) return { ok: false, reason: 'not-a-file' };
+  } catch {
+    return { ok: false, reason: 'not-found' };
+  }
+
+  if (realPath.startsWith('\\\\') || realPath.startsWith('//')) {
+    return { ok: false, reason: 'remote-unc-blocked' };
+  }
+  const realExt = path.extname(realPath).toLowerCase();
+  if (!ALLOWED_LOCAL_BROWSER_EXTS.has(realExt)) {
+    return { ok: false, reason: 'disallowed-ext' };
+  }
+
+  const targetUrl = pathToFileURL(realPath).href + hash;
+  try {
+    // rundll32 url.dll,FileProtocolHandler silently drops file:/// URLs on Windows;
+    // invoke the user's default https browser directly with file:/// URL (fallback: explorer.exe with raw path).
+    const browserExe = resolveWindowsDefaultBrowserExe({ execFileSyncFn, fsMod, env });
+    const cmd = browserExe || 'explorer.exe';
+    const args = browserExe ? [targetUrl] : [realPath];
+    const child = spawnFn(cmd, args, { detached: true, stdio: 'ignore', windowsHide: true });
+    child?.on?.('error', () => {});
+    child?.unref?.();
+    return { ok: true, path: realPath, url: targetUrl };
+  } catch {
+    return { ok: false, reason: 'launch-failed' };
+  }
+}
 
 export function openAllowlistedExternalLink(key, { execFileFn = execFile, platform = process.platform } = {}) {
   const url = Object.prototype.hasOwnProperty.call(ALLOWED_EXTERNAL_LINKS, key)
@@ -906,6 +1051,9 @@ export function createCdpManager({
               await send('Runtime.addBinding', { name: '__agGetSettingsState' });
               await send('Runtime.addBinding', { name: '__agUpdateSettings' });
               await send('Runtime.addBinding', { name: '__agOpenExternalUrl' });
+              if (process.platform === 'win32') {
+                await send('Runtime.addBinding', { name: '__agOpenLocalFile' });
+              }
               await send('Runtime.addBinding', { name: '__agCheckPluginUpdate' });
               await send('Runtime.addBinding', { name: '__agApplyPluginUpdate' });
             }
@@ -1102,6 +1250,20 @@ export function createCdpManager({
               } catch {}
               const key = String(req?.key || '').trim();
               if (key) openAllowlistedExternalLink(key);
+              return;
+            }
+            if (msg.method === 'Runtime.bindingCalled' && msg.params?.name === '__agOpenLocalFile') {
+              if (isSwarmIframe || !hostConfirmed) return;
+              let req = {};
+              try {
+                req = msg.params.payload ? JSON.parse(String(msg.params.payload)) : {};
+              } catch {}
+              const target = String(req?.target || '').trim();
+              const reqId = String(req?.reqId || '').trim();
+              const res = target ? openSafeLocalBrowserFile(target) : { ok: false, reason: 'empty' };
+              if (reqId) {
+                void invokePageCallback('__ag_on_open_local_file', reqId, res);
+              }
               return;
             }
             if (msg.method === 'Runtime.bindingCalled' && msg.params?.name === '__agCheckPluginUpdate') {
