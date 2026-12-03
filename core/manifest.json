@@ -115,8 +115,8 @@
       "bytes": 72371
     },
     "runtime/55-quota-ui.js": {
-      "sha256": "52cbd5633fcaacffa804439b7e7313eada8fc0af481204ea7d4bad03d04a1790",
-      "bytes": 54778
+      "sha256": "0c415a8438e2429151b2d098b0e8fb996a6c41e7ecacff356958028ab2fd840e",
+      "bytes": 56199
     },
     "runtime/60-i18n-engine.js": {
       "sha256": "4e0e544bbf345da8b29402f1bbc96e0ec7fabdf6ab6fc1e650518451a07ff505",
@@ -163,8 +163,8 @@
       "bytes": 28168
     },
     "styles/35-quota.css": {
-      "sha256": "eb88eb0ba3284bc5c38620b4d72d1ed9d57403e2f8160e5cbf5310e74ddfd027",
-      "bytes": 12943
+      "sha256": "c3142fed600f3a7b33001eca65ed69c27b7e15a89a32ce9132855b6d1c3c439a",
+      "bytes": 13025
     },
     "styles/38-activity-view.css": {
       "sha256": "3009de8c4360912cd08f1132d722ec5f6a1a6b133f125f49a9f7aaf791197e94",

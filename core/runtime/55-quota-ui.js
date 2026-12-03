@@ -658,13 +658,49 @@
         }
       }
 
+      function isHorizontalFlexContainer(node) {
+        if (!node) return false;
+        if (typeof getComputedStyle === 'function') {
+          try {
+            const cs = getComputedStyle(node);
+            if (cs) {
+              const display = String(cs.display || '');
+              const flexDir = String(cs.flexDirection || 'row');
+              if (display) {
+                return (display === 'flex' || display === 'inline-flex') && flexDir.startsWith('row');
+              }
+            }
+          } catch {}
+        }
+        const cls = typeof node.className === 'string' ? node.className : '';
+        return /\b(?:inline-)?flex\b/.test(cls) && !/\bflex-col(?:-reverse)?\b/.test(cls);
+      }
+
+      function resolveQuotaMountTarget() {
+        const settingsBtn = document.querySelector('[data-testid="settings-button"]');
+        if (!settingsBtn || !settingsBtn.parentElement) return null;
+        let anchor = settingsBtn;
+        let parent = settingsBtn.parentElement;
+        // Antigravity 2.37+ wraps settings-button in a horizontal flex row (`div.flex.items-center`);
+        // climb out of row wrappers so #ag-quota stacks above Settings instead of beside it.
+        for (let hops = 0; hops < 3 && parent && parent.parentElement && parent !== document.body; hops++) {
+          if (!isHorizontalFlexContainer(parent)) break;
+          anchor = parent;
+          parent = parent.parentElement;
+        }
+        if (isHorizontalFlexContainer(parent)) {
+          return { parent: settingsBtn.parentElement, anchor: settingsBtn };
+        }
+        return { parent, anchor };
+      }
+
       function ensureQuotaMount() {
         if (!SIDEBAR_ON) return null;
-        const settingsBtn = document.querySelector('[data-testid="settings-button"]');
-        const parent = settingsBtn && settingsBtn.parentElement;
-        if (!settingsBtn || !parent) {
+        const target = resolveQuotaMountTarget();
+        if (!target) {
           return null;
         }
+        const { parent, anchor } = target;
         let el = document.getElementById('ag-quota');
         if (!el) {
           el = document.createElement('div');
@@ -684,9 +720,9 @@
             onQuotaClick();
           });
         }
-        if (el.parentElement !== parent || el.nextElementSibling !== settingsBtn) {
+        if (el.parentElement !== parent || el.nextElementSibling !== anchor) {
           try {
-            parent.insertBefore(el, settingsBtn);
+            parent.insertBefore(el, anchor);
           } catch {
             return null;
           }
@@ -1361,12 +1397,10 @@
         }
         let needsRemount = false;
         if (SIDEBAR_ON) {
-          const settingsBtn = document.querySelector('[data-testid="settings-button"]');
+          const target = resolveQuotaMountTarget();
           const el = document.getElementById('ag-quota');
           needsRemount = Boolean(
-            settingsBtn &&
-              settingsBtn.parentElement &&
-              (!el || el.parentElement !== settingsBtn.parentElement || el.nextElementSibling !== settingsBtn)
+            target && (!el || el.parentElement !== target.parent || el.nextElementSibling !== target.anchor)
           );
         }
         const curModel = readCurrentModelLabel();

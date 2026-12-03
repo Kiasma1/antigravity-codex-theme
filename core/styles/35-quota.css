@@ -237,6 +237,10 @@
 #ag-quota {
   position: relative;
   display: block;
+  width: 100%;
+  box-sizing: border-box;
+  flex: 0 0 auto;
+  align-self: stretch;
   container-type: inline-size;
   margin: 4px 0 2px;
   padding: 5px 8px;
